@@ -1495,6 +1495,7 @@ class GLC_Gaze(nn.Module):
                 dim_in=embed_dim,
                 dim_embed=embed_dim,
                 conv_2d=use_2d_patch,
+                token_dims=self.patch_dims,
             )
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule

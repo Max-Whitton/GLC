@@ -551,6 +551,94 @@ class TestGazeMeter(object):
         logging.log_json_stats(self.stats)
 
 
+class GazeEvalMeter(object):
+    """
+    Gaze metrics accumulated over a whole split: F1/recall/precision at the
+    single threshold that maximizes F1 over all frames (as in
+    TestGazeMeter.finalize_metrics), and frame-averaged AUC.
+    """
+
+    def __init__(self, max_iter, cfg, split_name):
+        self._cfg = cfg
+        self.max_iter = max_iter
+        self.split_name = split_name
+        self.thresholds = np.linspace(0, 0.02, 11)
+        self.iter_timer = Timer()
+        self.data_timer = Timer()
+        self.net_timer = Timer()
+        self.reset()
+
+    def reset(self):
+        self.iter_timer.reset()
+        self.num_frames = 0
+        self.recall_sum = np.zeros(len(self.thresholds))
+        self.precision_sum = np.zeros(len(self.thresholds))
+        self.auc_sum = 0.0
+
+    def iter_tic(self):
+        self.iter_timer.reset()
+        self.data_timer.reset()
+
+    def iter_toc(self):
+        self.iter_timer.pause()
+        self.net_timer.pause()
+
+    def data_toc(self):
+        self.data_timer.pause()
+        self.net_timer.reset()
+
+    def update_stats(self, preds, labels_hm, labels, dataset):
+        n, recall_sum, precision_sum = metrics.gaze_f1_sums(preds, labels_hm, labels, dataset, self.thresholds)
+        if n == 0:
+            return
+        self.num_frames += n
+        self.recall_sum += recall_sum
+        self.precision_sum += precision_sum
+        self.auc_sum += metrics.auc(preds, labels_hm, labels, dataset=dataset) * n
+
+    def log_iter_stats(self, cur_epoch, cur_iter):
+        if (cur_iter + 1) % self._cfg.LOG_PERIOD != 0:
+            return
+        eta_sec = self.iter_timer.seconds() * (self.max_iter - cur_iter - 1)
+        stats = {
+            "_type": "val_iter",
+            "split": self.split_name,
+            "epoch": "{}/{}".format(cur_epoch + 1, self._cfg.SOLVER.MAX_EPOCH),
+            "iter": "{}/{}".format(cur_iter + 1, self.max_iter),
+            "time_diff": self.iter_timer.seconds(),
+            "eta": str(datetime.timedelta(seconds=int(eta_sec))),
+            "gpu_mem": "{:.2f}G".format(misc.gpu_mem_usage()),
+        }
+        logging.log_json_stats(stats)
+
+    def get_epoch_stats(self):
+        n = max(self.num_frames, 1)
+        recall = self.recall_sum / n
+        precision = self.precision_sum / n
+        f1 = 2 * recall * precision / (recall + precision + 1e-6)
+        best = int(np.argmax(f1))
+        return {
+            "f1": float(f1[best]),
+            "recall": float(recall[best]),
+            "precision": float(precision[best]),
+            "auc": self.auc_sum / n,
+            "threshold": float(self.thresholds[best]),
+            "frames": self.num_frames,
+        }
+
+    def log_epoch_stats(self, cur_epoch):
+        stats = {
+            "_type": "val_epoch",
+            "split": self.split_name,
+            "epoch": "{}/{}".format(cur_epoch + 1, self._cfg.SOLVER.MAX_EPOCH),
+            "gpu_mem": "{:.2f}G".format(misc.gpu_mem_usage()),
+            "RAM": "{:.2f}/{:.2f}G".format(*misc.cpu_mem_usage()),
+            **self.get_epoch_stats(),
+        }
+        logging.log_json_stats(stats)
+        return stats
+
+
 class ScalarMeter(object):
     """
     A scalar meter uses a deque to track a series of scaler values with a given
@@ -881,7 +969,6 @@ class TrainGazeMeter(object):
             "gpu_mem": "{:.2f}G".format(misc.gpu_mem_usage()),
             "RAM": "{:.2f}/{:.2f}G".format(*misc.cpu_mem_usage()),
             "loss": self.loss_total / self.num_samples,
-            "iou": self.iou_total / self.num_samples,
             "auc": self.auc_total / self.num_samples
         }
         recall = self.recall_total / self.num_samples

@@ -78,6 +78,12 @@ _C.TRAIN.CHECKPOINT_CLEAR_NAME_PATTERN = ()  # ("backbone.",)
 # If True, use FP16 for activations
 _C.TRAIN.MIXED_PRECISION = False
 
+# Autocast dtype for mixed precision: "float16" (with GradScaler) or "bfloat16".
+_C.TRAIN.MIXED_PRECISION_DTYPE = "float16"
+
+# Steps with a non-finite loss are skipped; this many in a row aborts training.
+_C.TRAIN.MAX_NONFINITE_STEPS = 20
+
 # ---------------------------------------------------------------------------- #
 # Augmentation options.
 # ---------------------------------------------------------------------------- #
@@ -609,6 +615,49 @@ _C.BENCHMARK.LOG_PERIOD = 100
 
 # If True, shuffle dataloader for epoch during benchmark.
 _C.BENCHMARK.SHUFFLE = True
+
+
+# ---------------------------------------------------------------------------- #
+# LoRA options (slowfast/models/lora.py)
+# ---------------------------------------------------------------------------- #
+_C.LORA = CfgNode()
+
+# Wrap target linears with LoRA and freeze all other parameters except TRAINABLE.
+_C.LORA.ENABLE = False
+
+_C.LORA.RANK = 16
+
+_C.LORA.ALPHA = 32.0
+
+_C.LORA.DROPOUT = 0.0
+
+# Linear layers (module-name suffixes) that get a LoRA update.
+_C.LORA.TARGETS = ["attn.qkv", "attn.proj", "mlp.fc1", "mlp.fc2"]
+
+# Parameters (name substrings) that stay fully trainable besides the LoRA weights.
+_C.LORA.TRAINABLE = ["patch_embed", "global_embed", "pos_embed", "norm", "classifier"]
+
+
+# ---------------------------------------------------------------------------- #
+# Gazelle dataset options
+# ---------------------------------------------------------------------------- #
+_C.GAZELLE = CfgNode()
+
+# Directory written by tools/gazelle_prep.py.
+_C.GAZELLE.INDEX_DIR = ""
+
+# Directory holding experiment_*/<subject>.tar; empty uses the one recorded in the index.
+_C.GAZELLE.FRAMES_DIR = ""
+
+_C.GAZELLE.TRAIN_SPLIT = "train"
+
+# Every split here is evaluated at each eval epoch and logged under its own name.
+_C.GAZELLE.VAL_SPLITS = ["val_chunk", "val_kid", "val_exp"]
+
+_C.GAZELLE.TEST_SPLIT = "val_chunk"
+
+# Only frames with label type 0 (fixation) contribute to the training loss.
+_C.GAZELLE.MASK_LOSS = True
 
 
 # ---------------------------------------------------------------------------- #
