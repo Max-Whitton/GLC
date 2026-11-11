@@ -21,6 +21,10 @@ Per split, writes to OUT/<split>/:
   metrics.json   F1/recall/precision/AUC as in training (GazeEvalMeter), for
                  the split and per experiment.
 
+With --interp-span (for models that sample a strided subset of the clip, e.g. 8x8), frames.csv.gz
+has a row for every frame of the clip span instead, with t the frame's offset in the span and
+pred_*/pred_peak linearly interpolated in time between the sampled frames.
+
 Usage:
   python tools/gazelle_predict.py --cfg configs/Gazelle/MVIT_B_16x4_CONV.yaml \
       --ckpt CKPT --out OUT --splits val_chunk val_kid val_exp [cfg overrides...]
@@ -57,7 +61,7 @@ def crop_geometry(h, w, size):
     return x_off * sx, y_off * sy, size * sx, size * sy
 
 
-def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False):
+def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False, interp_span=False):
     ds = Gazelle(cfg, "test", split_name=split)
     loader = torch.utils.data.DataLoader(ds, batch_size=cfg.TEST.BATCH_SIZE, shuffle=False,
                                          num_workers=num_workers, pin_memory=True)
@@ -109,11 +113,19 @@ def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False):
                 lab = ds._labelled[fidx]
                 to_x = lambda u: (x0 + u * cw) / w
                 to_y = lambda v: (y0 + v * ch) / h
-                for t in range(T):
+                p = np.stack([ax[b], ay[b], cx[b], cy[b], flat[b].max(-1)], 1)  # T,5 at the sampled frames
+                if interp_span:  # every frame of the span, predictions interpolated between sampled frames
+                    ts = np.arange(ds._clip_span)
+                    p = np.stack([np.interp(ts, ds._sample_offsets, p[:, k]) for k in range(5)], 1)
+                    fidx = ds._clip_start[ci] + ts
+                    gt, lab = ds._gaze[fidx], ds._labelled[fidx]
+                else:
+                    ts = range(T)
+                for t in ts:
                     rows.append((ci, t, seg_expt[seg], seg_kid[seg], seg_trial[seg], meta["path"][b].split("frames/")[-1],
                                  int(ds._frame_num[fidx[t]]), 0 if lab[t] else -1, w, h, x0, y0, cw, ch,
                                  gt[t, 0] if lab[t] else np.nan, gt[t, 1] if lab[t] else np.nan,
-                                 to_x(ax[b, t]), to_y(ay[b, t]), to_x(cx[b, t]), to_y(cy[b, t]), flat[b, t].max()))
+                                 to_x(p[t, 0]), to_y(p[t, 1]), to_x(p[t, 2]), to_y(p[t, 3]), p[t, 4]))
             if (it + 1) % 50 == 0:
                 logger.info(f"{split}: {it + 1}/{len(loader)} batches")
     if heatmaps is not None:
@@ -139,6 +151,8 @@ def main():
     p.add_argument("--splits", nargs="+", default=["val_chunk", "val_kid", "val_exp"])
     p.add_argument("--workers", type=int, default=12)
     p.add_argument("--save-heatmaps", action="store_true", help="also write the full per-frame heatmaps (~0.5 MB/clip)")
+    p.add_argument("--interp-span", action="store_true",
+                   help="write every frame of each clip span, predictions interpolated between sampled frames")
     p.add_argument("opts", nargs=argparse.REMAINDER)
     args = p.parse_args()
 
@@ -154,7 +168,7 @@ def main():
     cu.load_checkpoint(args.ckpt, model, data_parallel=False)
     model.eval()
     for split in args.splits:
-        predict_split(cfg, model, split, os.path.join(args.out, split), args.workers, args.save_heatmaps)
+        predict_split(cfg, model, split, os.path.join(args.out, split), args.workers, args.save_heatmaps, args.interp_span)
 
 
 if __name__ == "__main__":
