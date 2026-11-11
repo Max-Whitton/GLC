@@ -659,6 +659,12 @@ _C.GAZELLE.TEST_SPLIT = "val_chunk"
 # Only frames with label type 0 (fixation) contribute to the training loss.
 _C.GAZELLE.MASK_LOSS = True
 
+# Shared standalone metric implementation and original ROI annotations.
+# Empty paths resolve relative to this checkout's parent workspace.
+_C.GAZELLE.EVALUATION_DIR = ""
+_C.GAZELLE.ANNOTATIONS_DIR = ""
+_C.GAZELLE.FOV_JSON = ""
+
 
 # ---------------------------------------------------------------------------- #
 # Common train/test data loader options

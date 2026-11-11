@@ -219,6 +219,11 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None):
             to writer Tensorboard log.
     """
 
+    if cfg.TRAIN.DATASET == "gazelle" and not cfg.DETECTION.ENABLE:
+        from slowfast.utils.gazelle_validation import evaluate
+
+        return evaluate(val_loader, model, cur_epoch, cfg, writer)
+
     # Evaluation mode enabled. The running stats would not be updated.
     model.eval()
     val_meter.iter_tic()
@@ -301,8 +306,13 @@ def build_val(cfg):
     Returns:
         dict: split name -> (val_loader, val_meter).
     """
-    if cfg.TRAIN.DATASET == "gazelle":
-        val_loaders = {name: loader.construct_loader(cfg, "val", split_name=name) for name in cfg.GAZELLE.VAL_SPLITS}
+    if cfg.TRAIN.DATASET == "gazelle" and not cfg.DETECTION.ENABLE:
+        from slowfast.utils.gazelle_validation import build_validation
+
+        return build_validation(cfg)
+    elif cfg.TRAIN.DATASET == "gazelle":
+        val_loaders = {name: loader.construct_loader(cfg, "val", split_name=name)
+                       for name in cfg.GAZELLE.VAL_SPLITS}
     else:
         val_loaders = {"val": loader.construct_loader(cfg, "val")}
 
