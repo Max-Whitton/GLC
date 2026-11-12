@@ -28,6 +28,6 @@ setup(
         "tensorboard",
         "fairscale",
     ],
-    extras_require={"tensorboard_video_visualization": ["moviepy"]},
+    extras_require={"tensorboard_video_visualization": ["moviepy"], "wandb": ["wandb>=0.19"]},
     packages=find_packages(exclude=("configs", "tests")),
 )

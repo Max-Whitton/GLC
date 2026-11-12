@@ -15,14 +15,14 @@
 #SBATCH -o %x-%j.out
 
 set -euo pipefail
-ROOT=/work2/11913/maxwh/stampede3
-source $ROOT/envs/glc/bin/activate
-cd $ROOT/GLC
+ROOT=${GLC_WORKSPACE:-/work2/11980/wsashawn/stampede3}
+source "$ROOT/envs/glc/bin/activate"
+cd "$ROOT/GLC"
 
 NUM_GPUS=$(nvidia-smi -L | wc -l)
 nvidia-smi -L
 # 64-frame clips need ~8.5 GB/clip with AMP: 8 clips fit 80-96 GB GPUs.
-GPU_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)
+GPU_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | awk "NR==1")
 DEFAULT_CLIPS=$(( GPU_MB >= 75000 ? 8 : GPU_MB >= 40000 ? 4 : 2 ))
 CLIPS_PER_GPU=${CLIPS_PER_GPU:-$DEFAULT_CLIPS}
 echo "gpus=$NUM_GPUS x ${GPU_MB} MB, clips/gpu=$CLIPS_PER_GPU"
@@ -40,7 +40,7 @@ mkdir -p "$OUTPUT_DIR"
 
 python tools/run_net.py \
     --init_method tcp://localhost:$((10000 + SLURM_JOB_ID % 50000)) \
-    --cfg ${CFG:-configs/Gazelle/MVIT_B_16x4_CONV.yaml} \
+    --cfg "${CFG:-configs/Gazelle/MVIT_B_16x4_CONV.yaml}" \
     NUM_GPUS $NUM_GPUS \
     TRAIN.BATCH_SIZE $(( CLIPS_PER_GPU * NUM_GPUS )) \
     TEST.BATCH_SIZE $(( 6 * NUM_GPUS )) \

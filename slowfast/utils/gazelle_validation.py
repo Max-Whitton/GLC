@@ -7,6 +7,7 @@ from fvcore.common.config import CfgNode
 
 import slowfast.utils.distributed as du
 import slowfast.utils.logging as logging
+import slowfast.visualization.wandb_vis as wb
 from slowfast.datasets.gazelle import Gazelle
 from slowfast.utils.utils import frame_softmax
 
@@ -18,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Un
 
 if TYPE_CHECKING:
     from slowfast.visualization.tensorboard_vis import TensorboardWriter
+
+    from wandb.sdk.wandb_run import Run
 
 logger = logging.get_logger(__name__)
 WORKSPACE = Path(__file__).resolve().parents[3]
@@ -43,9 +46,7 @@ class ValidationWindows(torch.utils.data.Dataset):
         if (cfg.DATA.NUM_FRAMES, cfg.DATA.SAMPLING_RATE, cfg.DATA.TEST_CROP_SIZE) != (64, 1, 256):
             raise ValueError("Dense Gazelle validation requires 64 frames, rate 1 and crop size 256")
         self.cfg, self.split = cfg, split
-        self.metrics, self.windowing, self.adapter = load_shared(
-            cfg.GAZELLE.EVALUATION_DIR or WORKSPACE / "evaluation"
-        )
+        self._load_shared()
         self.dataset = Gazelle(cfg, "val", split_name=split)
         with np.load(Path(cfg.GAZELLE.INDEX_DIR) / f"{split}.npz", allow_pickle=False) as archive:
             self.index = {key: archive[key] for key in (
@@ -59,6 +60,22 @@ class ValidationWindows(torch.utils.data.Dataset):
             starts = self.windowing.window_starts(int(self.index["seg_len"][segment]))
             self.records.extend((int(segment), int(start), ordinal, len(starts))
                                 for ordinal, start in enumerate(starts))
+
+    def _load_shared(self) -> None:
+        self.metrics, self.windowing, self.adapter = load_shared(
+            self.cfg.GAZELLE.EVALUATION_DIR or WORKSPACE / "evaluation"
+        )
+
+    # Spawned DataLoader workers pickle the dataset; modules cannot be pickled.
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        for name in ("metrics", "windowing", "adapter"):
+            state.pop(name)
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._load_shared()
 
     def metadata(self, segment: int, positions: np.ndarray) -> Dict[str, np.ndarray]:
         indices = self.index["seg_start"][segment] + positions
@@ -86,8 +103,14 @@ class ValidationWindows(torch.utils.data.Dataset):
         segment, start, _, _ = self.records[item]
         tar = self.dataset._tar_paths[self.index["seg_tar"][segment]]
         indices = self.index["seg_start"][segment] + start + np.arange(64)
-        frames = [self.dataset._read_frame(tar, int(index), cv2.IMREAD_COLOR) for index in indices]
-        return self.adapter.preprocess_frames(frames, self.cfg)[0], item
+        # Full-resolution float32 clips are too large to retain per data worker.
+        frames = [
+            self.adapter.preprocess_frames(
+                [self.dataset._read_frame(tar, int(index), cv2.IMREAD_COLOR)], self.cfg
+            )[0]
+            for index in indices
+        ]
+        return torch.cat(frames, dim=1), item
 
 
 class ValidationMetrics:
@@ -197,6 +220,7 @@ def evaluate(
     epoch: int,
     cfg: CfgNode,
     writer: Optional["TensorboardWriter"],
+    wandb_run: Optional["Run"] = None,
 ) -> Dict[str, Any]:
     dataset = loader.dataset
     if not isinstance(dataset, ValidationWindows):
@@ -259,14 +283,23 @@ def evaluate(
         if stats["skipped_unknown_fov_frames"]:
             logger.warning(f"{dataset.split}: angular scoring skipped "
                            f"{stats['skipped_unknown_fov_frames']} valid frames with unknown FOV")
+        scalars = {key: stats["heatmap"][key] for key in (
+            "f1", "precision", "recall", "accuracy", "roc_auc", "threshold"
+        )}
+        scalars["auc_judd"] = stats["auc_judd"]["auc_judd"]
+        scalars.update({name: value[ValidationMetrics.POINT_NAMES[name]]
+                        for name, value in stats["points"].items()})
         if writer is not None:
-            scalars = {key: stats["heatmap"][key] for key in (
-                "f1", "precision", "recall", "accuracy", "roc_auc", "threshold"
-            )}
-            scalars["auc_judd"] = stats["auc_judd"]["auc_judd"]
-            scalars.update({name: value[ValidationMetrics.POINT_NAMES[name]]
-                            for name, value in stats["points"].items()})
             writer.add_scalars({f"Val/{dataset.split}/{key}": value
                                 for key, value in scalars.items() if value is not None},
                                global_step=epoch)
+        coverage = {
+            key: stats[key] for key in (
+                "retained_frames", "zero_mass_fallback_frames", "skipped_unknown_fov_frames"
+            )
+        }
+        coverage["gaze_valid_frames"] = stats["heatmap"]["frames"]
+        coverage.update({f"{name}_frames": value["count"] for name, value in stats["points"].items()})
+        coverage.update({f"{name}_status": value["status"] for name, value in stats["points"].items()})
+        wb.log_metrics(wandb_run, dataset.split, {**scalars, **coverage}, epoch + 1)
     return stats

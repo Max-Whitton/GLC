@@ -138,8 +138,12 @@ def save_checkpoint(path_to_job, model, optimizer, epoch, cfg, scaler=None):
     # Write the checkpoint.
     path_to_checkpoint = get_path_to_checkpoint(path_to_job, epoch + 1)
     os.makedirs(os.path.dirname(path_to_job), exist_ok=True)
-    with pathmgr.open(path_to_checkpoint, "wb") as f:
+    temporary = os.path.join(
+        os.path.dirname(path_to_checkpoint), ".saving_epoch_{:05d}.tmp".format(epoch + 1)
+    )
+    with pathmgr.open(temporary, "wb") as f:
         torch.save(checkpoint, f)
+    os.replace(temporary, path_to_checkpoint)
     return path_to_checkpoint
 
 

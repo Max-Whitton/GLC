@@ -18,6 +18,7 @@ import slowfast.utils.logging as logging
 import slowfast.utils.metrics as metrics
 import slowfast.utils.misc as misc
 import slowfast.visualization.tensorboard_vis as tb
+import slowfast.visualization.wandb_vis as wb
 from slowfast.datasets import loader
 from slowfast.datasets.mixup import MixUp
 from slowfast.models import build_model
@@ -41,6 +42,7 @@ def train_epoch(
     cur_epoch,
     cfg,
     writer=None,
+    wandb_run=None,
 ):
     """
     Perform the video training for one epoch.
@@ -155,6 +157,7 @@ def train_epoch(
             if cfg.NUM_GPUS > 1:
                 loss = du.all_reduce([loss])[0]
             loss = loss.item()
+            train_scalars = {"loss": loss, "lr": lr}
 
             # Update and log stats.
             train_meter.update_stats(None, None, None, loss, lr)
@@ -176,6 +179,10 @@ def train_epoch(
             preds_rescale = preds_rescale.view(preds.size())
             f1, recall, precision, threshold = metrics.adaptive_f1(preds_rescale, labels_hm, labels, dataset=cfg.TRAIN.DATASET)
             auc = metrics.auc(preds_rescale, labels_hm, labels, dataset=cfg.TRAIN.DATASET)
+            train_scalars = {
+                "loss": loss, "lr": lr, "f1": f1, "recall": recall,
+                "precision": precision, "auc": auc, "threshold": threshold,
+            }
 
             # Update and log stats.
             train_meter.update_stats(f1, recall, precision, auc, threshold, loss, lr,
@@ -195,6 +202,8 @@ def train_epoch(
                     global_step=data_size * cur_epoch + cur_iter,
                 )
 
+        wb.log_metrics(wandb_run, "train", train_scalars, cur_epoch + 1,
+                       step=data_size * cur_epoch + cur_iter)
         train_meter.iter_toc()  # measure all reduce for this meter
         train_meter.log_iter_stats(cur_epoch, cur_iter)
         train_meter.iter_tic()
@@ -205,7 +214,7 @@ def train_epoch(
 
 
 @torch.no_grad()
-def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None):
+def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None, wandb_run=None):
     """
     Evaluate the model on the val set.
     Args:
@@ -222,7 +231,7 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None):
     if cfg.TRAIN.DATASET == "gazelle" and not cfg.DETECTION.ENABLE:
         from slowfast.utils.gazelle_validation import evaluate
 
-        return evaluate(val_loader, model, cur_epoch, cfg, writer)
+        return evaluate(val_loader, model, cur_epoch, cfg, writer, wandb_run)
 
     # Evaluation mode enabled. The running stats would not be updated.
     model.eval()
@@ -288,6 +297,10 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None):
 
     # Log epoch stats.
     stats = val_meter.log_epoch_stats(cur_epoch)
+    if not cfg.DETECTION.ENABLE:
+        wb.log_metrics(wandb_run, val_meter.split_name, {
+            key: stats[key] for key in ("f1", "recall", "precision", "auc", "threshold", "frames")
+        }, cur_epoch + 1)
     if writer is not None and not cfg.DETECTION.ENABLE:
         prefix = "Val" if val_meter.split_name == "val" else f"Val/{val_meter.split_name}"
         writer.add_scalars({
@@ -394,14 +407,20 @@ def build_trainer(cfg):
 
 
 def train(cfg):
+    """Train with one root-process W&B run, closing it even if training fails."""
+    du.init_distributed_training(cfg)
+    resume = cfg.TRAIN.AUTO_RESUME and cu.has_checkpoint(cfg.OUTPUT_DIR)
+    with wb.training_run(cfg, resume=resume) as wandb_run:
+        _train(cfg, wandb_run)
+
+
+def _train(cfg, wandb_run=None):
     """
     Train a video model for many epochs on train set and evaluate it on val set.
     Args:
         cfg (CfgNode): configs. Details can be found in
             slowfast/config/defaults.py
     """
-    # Set up environment.
-    du.init_distributed_training(cfg)
     # Set random seed from configs.
     np.random.seed(cfg.RNG_SEED)
     torch.manual_seed(cfg.RNG_SEED)
@@ -490,6 +509,7 @@ def train(cfg):
             cur_epoch=cur_epoch,
             cfg=cfg,
             writer=writer,
+            wandb_run=wandb_run,
         )
         epoch_timer.epoch_toc()
         logger.info(
@@ -518,7 +538,12 @@ def train(cfg):
             )
         _ = misc.aggregate_sub_bn_stats(model)  # seems no influence
 
-        # Save a checkpoint.
+        # Evaluate the model on validation set.
+        if is_eval_epoch:
+            for val_loader, val_meter in vals.values():
+                eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer, wandb_run)
+
+        # A resumable epoch must include its validation, not just optimization.
         if is_checkp_epoch:
             cu.save_checkpoint(
                 path_to_job=cfg.OUTPUT_DIR,
@@ -528,10 +553,6 @@ def train(cfg):
                 cfg=cfg,
                 scaler=scaler if cfg.TRAIN.MIXED_PRECISION else None,
             )
-        # Evaluate the model on validation set.
-        if is_eval_epoch:
-            for val_loader, val_meter in vals.values():
-                eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer)
 
     if writer is not None:
         writer.close()

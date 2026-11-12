@@ -5,9 +5,12 @@ from slowfast.config.defaults import get_cfg
 from slowfast.utils import gazelle_validation as validation
 
 import json
+import pickle
 import pytest
 from pathlib import Path
 from types import SimpleNamespace
+
+LOAD_SHARED = validation.load_shared
 
 
 @pytest.fixture
@@ -46,7 +49,7 @@ def fixture(tmp_path, monkeypatch):
     ))
     shared = validation.load_shared(validation.WORKSPACE / "evaluation")
     shared[0].DEFAULT_THRESHOLDS = np.array([0, 0.01, 0.5, 1])
-    shared[2].preprocess_frames = lambda frames, cfg: [torch.zeros(3, 64, 1, 1)]
+    shared[2].preprocess_frames = lambda frames, cfg: [torch.zeros(3, len(frames), 1, 1)]
     monkeypatch.setattr(validation, "load_shared", lambda directory: shared)
     return cfg
 
@@ -62,6 +65,35 @@ def test_windows_shard_whole_sequences_without_padding(fixture, monkeypatch):
     fixture.DATA.NUM_FRAMES = 8
     with pytest.raises(ValueError, match="64 frames"):
         validation.ValidationWindows(fixture, "val_chunk")
+
+
+def test_windows_pickle_for_spawned_workers(fixture, monkeypatch):
+    dataset = validation.ValidationWindows(fixture, "val_chunk")
+    dataset.dataset = None
+    fixture.GAZELLE.EVALUATION_DIR = str(validation.WORKSPACE / "evaluation")
+    monkeypatch.setattr(validation, "load_shared", LOAD_SHARED)
+    restored = pickle.loads(pickle.dumps(dataset))
+    assert restored.records == dataset.records
+    assert list(restored.windowing.window_starts(96)) == [0, 32]
+    assert callable(restored.metrics.gaze_validity) and callable(restored.adapter.preprocess_frames)
+
+
+def test_bounded_preprocessing_matches_full_clip_preprocessing():
+    cfg = get_cfg()
+    cfg.DATA.TEST_CROP_SIZE = 256
+    _, _, adapter = validation.load_shared(validation.WORKSPACE / "evaluation")
+    frames = np.random.default_rng(0).integers(0, 256, (64, 8, 12, 3), dtype=np.uint8)
+    dataset = validation.ValidationWindows.__new__(validation.ValidationWindows)
+    dataset.cfg, dataset.adapter = cfg, adapter
+    dataset.records = [(0, 0, 0, 1)]
+    dataset.index = {"seg_tar": np.array([0]), "seg_start": np.array([0])}
+    dataset.dataset = SimpleNamespace(
+        _tar_paths=["unused"], _read_frame=lambda tar, index, flag: frames[index],
+    )
+    actual, item = dataset[0]
+    expected = adapter.preprocess_frames(list(frames), cfg)[0]
+    assert item == 0 and actual.shape == (3, 64, 256, 256)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_distributed_validation_with_uneven_and_empty_shards(fixture):
@@ -137,7 +169,9 @@ def test_evaluation_scores_every_blended_frame_once(fixture, monkeypatch, batch_
 
     scalars = []
     writer = SimpleNamespace(add_scalars=lambda values, **kwargs: scalars.append(values))
-    stats = eval_epoch(dataset_loader, Wrapper(), meter, 0, fixture, writer)
+    wandb_logs = []
+    wandb_run = SimpleNamespace(log=lambda values: wandb_logs.append(values))
+    stats = eval_epoch(dataset_loader, Wrapper(), meter, 0, fixture, writer, wandb_run)
     assert stats["retained_frames"] == 160
     assert stats["heatmap"]["frames"] == 158
     assert stats["points"]["distance"]["count"] == 158
@@ -160,6 +194,11 @@ def test_evaluation_scores_every_blended_frame_once(fixture, monkeypatch, batch_
         assert stats["heatmap"][key] == pytest.approx(expected[key])
     assert scalars and "Val/val_chunk/auc_judd" in scalars[0]
     assert not any("fixation" in key for key in scalars[0])
+    assert wandb_logs[0]["val_chunk/f1"] == stats["heatmap"]["f1"]
+    assert wandb_logs[0]["val_chunk/auc_judd"] == stats["auc_judd"]["auc_judd"]
+    assert wandb_logs[0]["val_chunk/gaze_valid_frames"] == 158
+    assert wandb_logs[0]["val_chunk/epoch"] == 1
+    assert not any("fixation" in key for key in wandb_logs[0])
     report = Path(fixture.OUTPUT_DIR) / "validation/val_chunk/epoch_001.json"
     assert json.loads(report.read_text())["retained_frames"] == 160
 

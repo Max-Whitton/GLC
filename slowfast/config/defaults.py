@@ -665,6 +665,15 @@ _C.GAZELLE.EVALUATION_DIR = ""
 _C.GAZELLE.ANNOTATIONS_DIR = ""
 _C.GAZELLE.FOV_JSON = ""
 
+# Optional root-process Weights & Biases reporting.
+_C.WANDB = CfgNode()
+_C.WANDB.ENABLE = False
+_C.WANDB.PROJECT = "glc"
+_C.WANDB.ENTITY = ""
+_C.WANDB.NAME = ""
+_C.WANDB.GROUP = ""
+_C.WANDB.MODE = "online"
+
 
 # ---------------------------------------------------------------------------- #
 # Common train/test data loader options

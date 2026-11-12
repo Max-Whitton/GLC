@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cache predictions of a trained checkpoint on the Gazelle val splits (tools/gazelle_predict.py).
-#   [CFG=...] CKPT=... INDEX_DIR=... OUT=... sbatch -p rtx-small scripts/gazelle_predict.sbatch
+#   [CFG=...] [PRED_ARGS=--interp-span] CKPT=... INDEX_DIR=... OUT=... sbatch -p rtx-small scripts/gazelle_predict.sbatch
 # Runs val_kid+val_exp on GPU 0 and val_chunk on GPU 1 in parallel.
 #SBATCH -J glc-predict
 #SBATCH -p rtx-small
@@ -22,8 +22,8 @@ if [[ -n "${SMOKE_INDEX:-}" ]]; then  # quick end-to-end check on a tiny index f
     CUDA_VISIBLE_DEVICES=0 python tools/gazelle_predict.py --cfg $CFG --ckpt "$CKPT" --out "$OUT/_smoke" \
         --splits val_chunk --workers $W GAZELLE.INDEX_DIR "$SMOKE_INDEX" TEST.BATCH_SIZE 2
 fi
-CUDA_VISIBLE_DEVICES=0 python tools/gazelle_predict.py --cfg $CFG --ckpt "$CKPT" --out "$OUT" \
+CUDA_VISIBLE_DEVICES=0 python tools/gazelle_predict.py --cfg $CFG --ckpt "$CKPT" --out "$OUT" ${PRED_ARGS:-} \
     --splits val_kid val_exp --workers $W GAZELLE.INDEX_DIR "$INDEX_DIR" TEST.BATCH_SIZE 8 &
-CUDA_VISIBLE_DEVICES=1 python tools/gazelle_predict.py --cfg $CFG --ckpt "$CKPT" --out "$OUT" \
+CUDA_VISIBLE_DEVICES=1 python tools/gazelle_predict.py --cfg $CFG --ckpt "$CKPT" --out "$OUT" ${PRED_ARGS:-} \
     --splits val_chunk --workers $W GAZELLE.INDEX_DIR "$INDEX_DIR" TEST.BATCH_SIZE 8 &
 wait -n && wait -n
