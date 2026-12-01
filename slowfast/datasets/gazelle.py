@@ -16,6 +16,9 @@ gazelle_prep.py). Metrics and, with GAZELLE.MASK_LOSS, the loss only use type-0
 frames. Gaze of type -1 frames is linearly interpolated, only so the
 gaze-aware random crop has a position to work with.
 
+With GAZELLE.KL_FIX_LABELS_DIR (training only), frames whose label there is not 1 (not a fixation, or unknown)
+also get type -1, so the KL loss (MASK_LOSS) covers fixation frames only; the fixation head is unaffected.
+
 With FIX_HEAD.ENABLE, label column 3 is the frame's fixation label from
 GAZELLE.FIX_LABELS_DIR/<split>.npy (1 fixation, 0 not, -1 unknown), for the
 fixation/saccade head. With FIX_HEAD.CLIP_LEVEL every frame of the clip carries the clip's label instead
@@ -75,6 +78,12 @@ class Gazelle(torch.utils.data.Dataset):
         # Gaps never touch a segment boundary, so interpolating over the flat
         # frame array only ever uses neighbours from the same segment.
         self._labelled = np.isfinite(self._gaze[:, 0])
+        self._klfix = None
+        if self.cfg.GAZELLE.KL_FIX_LABELS_DIR and self.mode == "train":
+            p = os.path.join(self.cfg.GAZELLE.KL_FIX_LABELS_DIR, f"{self.split_name}.npy")
+            self._klfix = np.load(p)
+            assert len(self._klfix) == len(self._frame_num), f"{p} does not match the index"
+            assert self.cfg.GAZELLE.MASK_LOSS, "KL_FIX_LABELS_DIR needs GAZELLE.MASK_LOSS"
         self._fix = None
         if self.cfg.FIX_HEAD.ENABLE:
             fix_path = os.path.join(self.cfg.GAZELLE.FIX_LABELS_DIR, f"{self.split_name}.npy")
@@ -183,6 +192,8 @@ class Gazelle(torch.utils.data.Dataset):
         label = np.zeros((self._num_frames, 3 if self._fix is None else 4), np.float64)
         label[:, :2] = self._gaze[idx]
         label[~self._labelled[idx], 2] = -1
+        if self._klfix is not None:  # gaze loss on fixation frames only
+            label[self._klfix[idx] != 1, 2] = -1
         if self._fix is not None:
             label[:, 3] = self._fix[idx]
             if self.cfg.FIX_HEAD.CLIP_LEVEL:  # saccade if any looked-at frame is not a fixation

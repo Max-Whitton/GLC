@@ -23,7 +23,7 @@ export PYTHONPATH=$ROOT/GLC_vjepa21  # the glc env has GLC/ installed in develop
 NUM_GPUS=$(nvidia-smi -L | wc -l)
 nvidia-smi -L
 # 64-frame clips need ~8.5 GB/clip with AMP: 8 clips fit 80-96 GB GPUs.
-GPU_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)
+GPU_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | sed -n 1p)  # not head: SIGPIPE + pipefail can kill the script
 DEFAULT_CLIPS=$(( GPU_MB >= 75000 ? 8 : GPU_MB >= 40000 ? 4 : 2 ))
 CLIPS_PER_GPU=${CLIPS_PER_GPU:-$DEFAULT_CLIPS}
 echo "gpus=$NUM_GPUS x ${GPU_MB} MB, clips/gpu=$CLIPS_PER_GPU"

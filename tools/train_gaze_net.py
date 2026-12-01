@@ -111,7 +111,7 @@ def train_epoch(
             # KL-Divergence
             preds = frame_softmax(preds, temperature=2)
             if cfg.TRAIN.DATASET == "gazelle" and cfg.GAZELLE.MASK_LOSS:
-                loss = loss_fun(preds, labels_hm, mask=labels[:, :, 2] == 0)  # fixation frames only
+                loss = loss_fun(preds, labels_hm, mask=labels[:, :, 2] == 0)  # labelled frames (+ fixation only with KL_FIX_LABELS_DIR)
             else:
                 loss = loss_fun(preds, labels_hm)
             if cfg.FIX_HEAD.ENABLE:  # fixation/saccade head: weighted BCE next to the KL loss

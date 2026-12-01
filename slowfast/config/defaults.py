@@ -663,6 +663,17 @@ _C.GAZELLE.MASK_LOSS = True
 # 0 not, -1 unknown). Needed when FIX_HEAD.ENABLE; they become label column 3.
 _C.GAZELLE.FIX_LABELS_DIR = ""
 
+# Gaze (KL) loss on fixation frames only (user request 2026-11-18): with a folder of <split>.npy labels in the
+# same format (1 fixation, 0 not, -1 unknown), training frames whose label is not 1 get frame type -1 (column 2),
+# so GAZELLE.MASK_LOSS leaves them out of the KL loss. Training only: val/test labels, metrics and the
+# fixation head's labels (FIX_LABELS_DIR) are unchanged. Eval ground truth: gazelle/fixation_labels_evalgt.
+_C.GAZELLE.KL_FIX_LABELS_DIR = ""
+
+# dataset_v2 utterance windows (slowfast/datasets/gazelle_utt.py): INDEX_DIR is dataset_v2/index_glc; windows
+# have variable even lengths, batched by length with FRAMES_PER_GPU frames per GPU (>= 1 window).
+_C.GAZELLE.UTTERANCES = False
+_C.GAZELLE.FRAMES_PER_GPU = 64
+
 
 # ---------------------------------------------------------------------------- #
 # Fixation/saccade head (GLC paper, Sec. 4.3): a linear layer on the encoder's
