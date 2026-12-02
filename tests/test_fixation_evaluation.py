@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import torch
 
 from slowfast.config.defaults import get_cfg
@@ -11,6 +12,7 @@ import json
 import pytest
 from pathlib import Path
 from test_fixation import indexed_cfg, small_glc  # noqa: F401
+from tools import gazelle_predict as prediction
 from tools import test_gaze_net as evaluation
 from types import SimpleNamespace
 
@@ -203,3 +205,51 @@ def test_evaluator_writes_metrics_json(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluation, "perform_test", lambda *args: SimpleNamespace(stats=expected))
     evaluation.test(cfg)
     assert json.loads((tmp_path / "metrics.json").read_text()) == expected
+
+
+@pytest.mark.parametrize("enabled,rate", [(False, 1), (True, 1), (True, 2)])
+def test_prediction_exports_fixation_with_sampled_frame_metrics(
+    indexed_cfg, monkeypatch, tmp_path, enabled, rate,
+):
+    cfg, index = indexed_cfg
+    cfg.FIXATION.ENABLE = enabled
+    cfg.DATA.SAMPLING_RATE = rate
+    cfg.TRAIN.MIXED_PRECISION = False
+    cfg.TEST.BATCH_SIZE = 2
+    np.savez(Path(cfg.GAZELLE.INDEX_DIR) / "val_kid.npz", **index)
+    monkeypatch.setattr(Gazelle, "_read_frame", lambda *args: np.zeros((16, 16, 3), np.uint8))
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, **kwargs: self)
+    monkeypatch.setattr(prediction, "GazeEvalMeter", lambda *args: SimpleNamespace(
+        update_stats=lambda *args, **kwargs: None, get_epoch_stats=lambda: {"f1": 0.25},
+    ))
+
+    class Model(torch.nn.Module):
+        def forward(self, inputs, return_fixation=False):
+            assert return_fixation == enabled
+            heatmaps = torch.zeros(len(inputs[0]), 1, 4, 4, 4)
+            if return_fixation:
+                return {
+                    "heatmaps": heatmaps,
+                    "fixation_logits": torch.tensor([[-2.0, 2.0, -2.0, 2.0]]).expand(len(inputs[0]), -1),
+                }
+            return heatmaps
+
+    output = tmp_path / "predictions"
+    result = prediction.predict_split(
+        cfg, Model(), "val_kid", str(output), num_workers=0, interp_span=True,
+    )
+    rows = pd.read_csv(output / "frames.csv.gz")
+    assert result["all"] == {"f1": 0.25}
+    assert json.loads((output / "metrics.json").read_text()) == result
+    if enabled:
+        assert result["fixation"]["frames"] == (11 if rate == 1 else 3)
+        frame_indices = rows["frame_num"].to_numpy() - 100
+        np.testing.assert_array_equal(rows["fix_label"], index["fixation"][frame_indices])
+        sampled_probabilities = torch.tensor([-2.0, 2.0, -2.0, 2.0]).sigmoid().numpy()
+        offsets = torch.linspace(0, 4 * rate - 1, 4).long().numpy()
+        expected = np.interp(np.arange(4 * rate), offsets, sampled_probabilities)
+        for _, clip_rows in rows.groupby("clip"):
+            np.testing.assert_allclose(clip_rows["pred_fix"], expected, atol=1e-5)
+    else:
+        assert "fixation" not in result
+        assert "pred_fix" not in rows and "fix_label" not in rows

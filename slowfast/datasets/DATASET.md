@@ -100,6 +100,14 @@ The existing heatmap loss, temperature, gaze-validity masks, and gaze metrics
 are unchanged, including on non-fixation frames. In particular, gaze label
 column 2 is **not** the binary fixation target.
 
+Set `GAZELLE.KL_FIXATION_ONLY True` to restrict the training heatmap loss to
+frames with both observed gaze and indexed `fixation=1`. Non-fixation and unknown
+fixation labels are excluded from that loss only; validation/test gaze metrics,
+gaze label columns, and the auxiliary classification objective are unchanged.
+This option defaults to false and requires `GAZELLE.MASK_LOSS True` and `kldiv`,
+without mixup or detection. It uses the same fixation-aware NPZ index even when
+`FIXATION.ENABLE False`; separate label files are not needed.
+
 Training logs `heatmap_loss`, `fixation_loss`, and the globally observed
 `fixation_frames` count alongside total loss in JSON logs, TensorBoard, and W&B.
 An entirely unannotated batch logs a warning and trains only the heatmap
@@ -109,8 +117,9 @@ requires an index containing observed fixation targets.
 The default `model(inputs)` return remains the heatmap tensor. Training requests
 `model(inputs, return_fixation=True)` to obtain `heatmaps` and raw
 `fixation_logits` with shape `[B,T]`. Apply sigmoid and a chosen threshold to
-these logits when explicitly using binary predictions. CSV/heatmap exports and
-`return_glc=True` remain heatmap-only.
+these logits when explicitly using binary predictions. Heatmap exports and the
+default `return_glc=True` output remain unchanged. Prediction CSVs can also
+include fixation probabilities and labels as described below.
 
 With `FIXATION.ENABLE True`, training-time validation also evaluates fixation
 classification on every `GAZELLE.VAL_SPLITS` split at the existing evaluation
@@ -198,3 +207,55 @@ To isolate training without dense validation dependencies, also override
 parameters after training, checkpoint reload, and the unchanged heatmap-only
 default output inside the GPU allocation. CPU unit tests do not establish that
 GPU/AMP training succeeds.
+
+### Fixation prediction exports
+
+With `FIXATION.ENABLE True`, `tools/gazelle_predict.py` adds `pred_fix` (sigmoid
+probability) and `fix_label` (0/1, or -1 for unknown) to `frames.csv.gz`, and the
+existing binary metric fields under `fixation` in `metrics.json`. It requires
+compatible trained fixation-head weights, just like standalone testing.
+
+```bash
+python tools/gazelle_predict.py \
+  --cfg configs/Gazelle/MVIT_B_16x4_CONV.yaml \
+  --ckpt /path/to/dual_head_checkpoint.pyth --out /path/to/predictions \
+  --splits val_kid --workers 4 \
+  GAZELLE.INDEX_DIR /path/to/fixation_index FIXATION.ENABLE True
+```
+
+These are clip-based, sampled-frame metrics, not dense training-validation
+metrics. `--interp-span` interpolates predictions (including fixation
+probabilities) for CSV rows between sampled frames; labels always come directly
+from the index. Interpolated rows are not added to the metric counts.
+Disabling fixation preserves the existing gaze-only export columns.
+
+### V-JEPA 2.1 encoder
+
+`configs/Gazelle/VJEPA21_L_64x1_FIX.yaml` selects `GLC_VJEPA`: a frozen-by-default
+V-JEPA 2.1 ViT-L encoder, feature pyramid, attentive global-token pooler, and GLC
+decoder. Its fixation head uses the same final decoder features, `FIXATION.*`
+settings, indexed targets, return API, and metric definitions as `GLC_Gaze`.
+
+Only 64 consecutive frames (sampling rate 1) and 256-pixel train/test crops are
+supported by this integration; heatmaps are 64x64. Training uses the existing
+dense validation protocol, with no clip-validation fallback. Strided V-JEPA
+configs, variable-length utterance datasets, and the encoder-based `FIX_HEAD`
+implementation are not included.
+
+Set `VJEPA.CHECKPOINT` to the local Meta encoder checkpoint and `VJEPA.GLC_INIT`
+to the GLC checkpoint used to initialize shared decoder modules. The latter can
+be an empty string for random initialization of those modules. Defaults refer
+to the original workspace and must be overridden if those files are elsewhere.
+The existing launcher is unchanged:
+
+```bash
+CFG=configs/Gazelle/VJEPA21_L_64x1_FIX.yaml \
+INDEX_DIR=/path/to/fixation_index ANNOTATIONS_DIR=/path/to/annotations \
+  sbatch scripts/gazelle_train.sbatch \
+  VJEPA.CHECKPOINT /path/to/vjepa21.pt \
+  VJEPA.GLC_INIT /path/to/GLC_Ego4D.pyth
+```
+
+Evaluation and prediction must use that same config and encoder checkpoint.
+Dense validation still requires the shared evaluation modules and original ROI
+annotations documented above.

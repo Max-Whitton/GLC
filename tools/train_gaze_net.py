@@ -113,7 +113,10 @@ def train_epoch(
             # KL-Divergence
             preds = frame_softmax(preds, temperature=2)
             if cfg.TRAIN.DATASET == "gazelle" and cfg.GAZELLE.MASK_LOSS:
-                loss = loss_fun(preds, labels_hm, mask=labels[:, :, 2] == 0)  # observed gaze only
+                gaze_mask = labels[:, :, 2] == 0
+                if cfg.GAZELLE.KL_FIXATION_ONLY:
+                    gaze_mask = gaze_mask & (meta["fixation"].to(preds.device) == 1)
+                loss = loss_fun(preds, labels_hm, mask=gaze_mask)
             else:
                 loss = loss_fun(preds, labels_hm)
             if cfg.FIXATION.ENABLE:

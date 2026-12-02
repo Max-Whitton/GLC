@@ -68,7 +68,8 @@ class Gazelle(torch.utils.data.Dataset):
         self._nbytes = d["nbytes"]
         self._gaze = d["gaze"]
         self._fixation = None
-        if self.cfg.FIXATION.ENABLE and self.mode in ("train", "test"):
+        if ((self.cfg.FIXATION.ENABLE and self.mode in ("train", "test"))
+                or (self.cfg.GAZELLE.KL_FIXATION_ONLY and self.mode == "train")):
             if "fixation" not in d:
                 raise ValueError(f"{path} lacks fixation targets; rebuild with tools/gazelle_prep.py")
             fixation = d["fixation"]
@@ -82,6 +83,15 @@ class Gazelle(torch.utils.data.Dataset):
             )
             if observed == 0:
                 raise ValueError(f"{path}: no observed fixation labels in clip-eligible segments")
+            if self.cfg.GAZELLE.KL_FIXATION_ONLY and self.mode == "train" and not any(
+                np.any(
+                    (fixation[start:start + length] == 1)
+                    & np.isfinite(self._gaze[start:start + length]).all(axis=1)
+                )
+                for start, length in zip(self._seg_start, self._seg_len)
+                if length >= self._clip_span
+            ):
+                raise ValueError(f"{path}: no observed gaze on fixation frames in clip-eligible segments")
         # Gaps never touch a segment boundary, so interpolating over the flat
         # frame array only ever uses neighbours from the same segment.
         self._labelled = np.isfinite(self._gaze[:, 0])

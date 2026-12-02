@@ -4,6 +4,7 @@ import torch
 from slowfast.config.defaults import assert_and_infer_cfg, get_cfg
 from slowfast.datasets.gazelle import Gazelle
 from slowfast.models.custom_video_model_builder import GLC_Gaze
+from slowfast.models.glc_vjepa import GLC_VJEPA
 from slowfast.models.lora import apply_lora
 from slowfast.models.losses import masked_fixation_bce
 from slowfast.utils import checkpoint as cu
@@ -132,6 +133,22 @@ def test_loader_validates_enabled_training_indexes(indexed_cfg, failure):
     Gazelle(cfg, "val", split_name="train")
 
 
+def test_fixation_only_gaze_training_loads_indexed_targets_without_a_head(indexed_cfg, monkeypatch):
+    cfg, index = indexed_cfg
+    cfg.FIXATION.ENABLE = False
+    cfg.GAZELLE.KL_FIXATION_ONLY = True
+    monkeypatch.setattr(np.random, "randint", lambda *args: 0)
+    monkeypatch.setattr(Gazelle, "_read_frame", lambda *args: np.zeros((16, 16, 3), np.uint8))
+    _, labels, _, _, meta = Gazelle(cfg, "train")[0]
+    assert labels[:, 2].tolist() == [0, -1, -1, 0]
+    assert meta["fixation"].tolist() == [0, 0, -1, 1]
+    assert "fixation" not in Gazelle(cfg, "val", split_name="train")[0][-1]
+    index["fixation"][:] = 0
+    np.savez(Path(cfg.GAZELLE.INDEX_DIR) / "train.npz", **index)
+    with pytest.raises(ValueError, match="no observed gaze on fixation frames"):
+        Gazelle(cfg, "train")
+
+
 def test_masked_bce_ignores_unknown_and_handles_all_missing():
     logits = torch.tensor([[0.5, -0.5, float("nan")]], requires_grad=True)
     loss, count = masked_fixation_bce(logits, torch.tensor([[1, 0, -1]]), pos_weight=2)
@@ -256,6 +273,65 @@ def test_glc_output_contract_and_both_head_gradients(frames):
         disabled(inputs, return_fixation=True)
 
 
+def test_vjepa_uses_decoder_fixation_head_and_preserves_output_contract():
+    """Exercise the V-JEPA output path without loading a pretrained encoder."""
+    model = GLC_VJEPA.__new__(GLC_VJEPA)
+    torch.nn.Module.__init__(model)
+    model.cfg = get_cfg()
+    model.cfg.FIXATION.ENABLE = True
+    model.global_embed_num = 1
+    model.freeze = True
+
+    class Encoder(torch.nn.Module):
+        def forward(self, inputs):
+            features = inputs[:, 0, ::2, 0, 0, None].expand(-1, -1, 96)
+            return [features] * 4
+
+    class Pooler(torch.nn.Module):
+        def forward(self, inputs):
+            return inputs.mean(dim=1, keepdim=True)
+
+    class Stage(torch.nn.Module):
+        def forward(self, inputs, grid):
+            return inputs, [32, 1, 1]
+
+    class Decoder(torch.nn.Module):
+        def forward(self, inputs, thw):
+            return torch.cat([inputs[:, :1], inputs[:, 1:].repeat_interleave(2, dim=1)], 1), [64, 1, 1]
+
+    class Pixels(torch.nn.Module):
+        def forward(self, inputs):
+            return inputs.new_zeros(1, 1, 1).expand(len(inputs), 32 * 64 * 64, 96)
+
+    model.encoder = Encoder()
+    model.pooler = Pooler()
+    model.global_embed = torch.nn.Identity()
+    model.global_proj = torch.nn.ModuleList([torch.nn.Identity() for _ in range(3)])
+    model.pyramid = torch.nn.ModuleList([Stage() for _ in range(4)])
+    model.global_fuse = BlockStub()
+    model.norm = torch.nn.Identity()
+    for number in range(1, 4):
+        setattr(model, f"decode_block{number}", BlockStub())
+    model.decode_block4 = Decoder()
+    model.patch_embed = Pixels()
+    model.classifier = torch.nn.Conv3d(96, 1, 1)
+    model.fixation_head = torch.nn.Linear(96, 1)
+    model.train()
+    assert not model.encoder.training
+    inputs = [torch.ones(1, 3, 64, 1, 1).expand(-1, -1, -1, 256, 256)]
+    heatmaps = model(inputs)
+    outputs = model(inputs, return_fixation=True, return_glc=True)
+    torch.testing.assert_close(outputs["heatmaps"], heatmaps)
+    assert outputs["fixation_logits"].shape == (1, 64)
+    torch.testing.assert_close(model(inputs, return_glc=True)[1], outputs["glc"])
+    (outputs["heatmaps"].sum() + outputs["fixation_logits"].sum()).backward()
+    assert model.classifier.weight.grad.abs().sum() > 0
+    assert model.fixation_head.weight.grad.abs().sum() > 0
+    model.cfg.FIXATION.ENABLE = False
+    with pytest.raises(ValueError, match="FIXATION.ENABLE"):
+        model(inputs, return_fixation=True)
+
+
 def test_lora_keeps_new_head_trainable_and_rejects_frozen_override():
     model = small_glc(8)
     apply_lora(model, model.cfg)
@@ -312,13 +388,17 @@ def test_config_rejects_invalid_loss_settings(key, value):
 
 
 @pytest.mark.parametrize("targets", [[1, 0], [-1, -1]])
-def test_training_combines_losses_without_masking_nonfixation_gaze(monkeypatch, caplog, targets):
+@pytest.mark.parametrize("fixation_only", [False, True])
+def test_training_combines_losses_with_optional_fixation_only_gaze_mask(
+    monkeypatch, caplog, targets, fixation_only,
+):
     from tools import train_gaze_net as training
 
     cfg = get_cfg()
     cfg.NUM_GPUS = 0
     cfg.FIXATION.ENABLE = True
     cfg.FIXATION.LOSS_WEIGHT = 2.0
+    cfg.GAZELLE.KL_FIXATION_ONLY = fixation_only
     cfg.TRAIN.DATASET = "gazelle"
     cfg.TRAIN.MIXED_PRECISION = False
     cfg.MODEL.LOSS_FUNC = "kldiv"
@@ -363,4 +443,8 @@ def test_training_combines_losses_without_masking_nonfixation_gaze(monkeypatch, 
         assert scalars["Train/fixation_loss"] == 0
         torch.testing.assert_close(model.fixation, torch.zeros_like(model.fixation))
         assert "No fixation labels" in caplog.text
-    assert not torch.equal(before[:, :, 1], model.heatmaps[:, :, 1])
+    if fixation_only:
+        torch.testing.assert_close(before[:, :, 1], model.heatmaps[:, :, 1])
+        assert torch.equal(before[:, :, 0], model.heatmaps[:, :, 0]) == (targets[0] != 1)
+    else:
+        assert not torch.equal(before[:, :, 1], model.heatmaps[:, :, 1])

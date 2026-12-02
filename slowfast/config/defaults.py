@@ -649,6 +649,20 @@ _C.FIXATION.POS_WEIGHT = 1.0
 
 
 # ---------------------------------------------------------------------------- #
+# GLC with a V-JEPA 2.1 encoder
+# ---------------------------------------------------------------------------- #
+_C.VJEPA = CfgNode()
+_C.VJEPA.CHECKPOINT = "/work2/11913/maxwh/stampede3/GazeFlow/checkpoints/vjepa2_1-vitl-dist-vitG-384/vjepa2_1_vitl_dist_vitG_384.pt"
+_C.VJEPA.CHECKPOINT_KEY = "ema_encoder"
+_C.VJEPA.ARCH = "vit_large"
+_C.VJEPA.OUT_LAYERS = [5, 11, 17, 23]
+_C.VJEPA.FREEZE = True
+_C.VJEPA.POOLER_DEPTH = 4
+_C.VJEPA.POOLER_HEADS = 16
+_C.VJEPA.GLC_INIT = "/work2/11913/maxwh/stampede3/weights/GLC_Ego4D.pyth"
+
+
+# ---------------------------------------------------------------------------- #
 # Gazelle dataset options
 # ---------------------------------------------------------------------------- #
 _C.GAZELLE = CfgNode()
@@ -668,6 +682,9 @@ _C.GAZELLE.TEST_SPLIT = "val_chunk"
 
 # Only frames with label type 0 (observed gaze) contribute to the heatmap loss.
 _C.GAZELLE.MASK_LOSS = True
+
+# Training-only intersection with indexed fixation=1; gaze metrics are unchanged.
+_C.GAZELLE.KL_FIXATION_ONLY = False
 
 # Shared standalone metric implementation and original ROI annotations.
 # Empty paths resolve relative to this checkout's parent workspace.
@@ -1020,9 +1037,21 @@ custom_config.add_custom_config(_C)
 
 
 def assert_and_infer_cfg(cfg):
+    if cfg.MODEL.MODEL_NAME == "GLC_VJEPA" and (
+        cfg.DATA.NUM_FRAMES, cfg.DATA.SAMPLING_RATE,
+        cfg.DATA.TRAIN_CROP_SIZE, cfg.DATA.TEST_CROP_SIZE,
+    ) != (64, 1, 256, 256):
+        raise ValueError("GLC_VJEPA requires 64 frames, sampling rate 1 and crop size 256")
+    if cfg.TRAIN.ENABLE and cfg.GAZELLE.KL_FIXATION_ONLY and (
+        cfg.TRAIN.DATASET != "gazelle" or not cfg.GAZELLE.MASK_LOSS
+        or cfg.MODEL.LOSS_FUNC != "kldiv" or cfg.MIXUP.ENABLE or cfg.DETECTION.ENABLE
+    ):
+        raise ValueError(
+            "GAZELLE.KL_FIXATION_ONLY requires masked Gazelle KL training, without mixup or detection"
+        )
     if cfg.FIXATION.ENABLE:
-        if cfg.MODEL.MODEL_NAME != "GLC_Gaze":
-            raise ValueError("FIXATION.ENABLE requires MODEL.MODEL_NAME GLC_Gaze")
+        if cfg.MODEL.MODEL_NAME not in ("GLC_Gaze", "GLC_VJEPA"):
+            raise ValueError("FIXATION.ENABLE requires MODEL.MODEL_NAME GLC_Gaze or GLC_VJEPA")
         for name in ("LOSS_WEIGHT", "POS_WEIGHT"):
             value = getattr(cfg.FIXATION, name)
             if not math.isfinite(value) or value <= 0:

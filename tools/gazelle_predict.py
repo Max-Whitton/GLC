@@ -10,7 +10,7 @@ Per split, writes to OUT/<split>/:
                  to 256, then centre-cropped). Row-major: [clip, t, y, x].
   frames.csv.gz  one row per clip frame:
                    clip, t, expt, kid, trial, tar, frame_num, label_type
-                   (0 = fixation/labelled, -1 = bridged gap without gaze),
+                   (0 = observed gaze, -1 = bridged gap without gaze),
                    img_w, img_h (original frame size),
                    crop_x0, crop_y0, crop_w, crop_h (crop in original pixels),
                    gt_x, gt_y (ground-truth gaze, normalized to the full frame;
@@ -18,22 +18,22 @@ Per split, writes to OUT/<split>/:
                    pred_x, pred_y (heatmap argmax), pred_com_x, pred_com_y
                    (heatmap centre of mass), all normalized to the full frame,
                    pred_peak (max heatmap probability)
+                 with FIXATION.ENABLE also pred_fix (fixation probability)
+                 and fix_label (1 fixation, 0 non-fixation, -1 unknown)
   metrics.json   F1/recall/precision/AUC as in training (GazeEvalMeter), for
-                 the split and per experiment.
+                 the split and per experiment; optional binary metrics under "fixation".
 
 With --interp-span (for models that sample a strided subset of the clip, e.g. 8x8), frames.csv.gz
 has a row for every frame of the clip span instead, with t the frame's offset in the span and
 pred_*/pred_peak linearly interpolated in time between the sampled frames.
+Fixation labels are read from the index, never interpolated. Fixation metrics
+score sampled frames only, even with --interp-span; these are clip-based metrics,
+not the overlapping-window, blended metrics from dense training validation.
 
 Usage:
   python tools/gazelle_predict.py --cfg configs/Gazelle/MVIT_B_16x4_CONV.yaml \
       --ckpt CKPT --out OUT --splits val_chunk val_kid val_exp [cfg overrides...]
 """
-
-import argparse
-import json
-import math
-import os
 
 import numpy as np
 import pandas as pd
@@ -41,11 +41,17 @@ import torch
 
 import slowfast.utils.checkpoint as cu
 import slowfast.utils.logging as logging
-from slowfast.config.defaults import get_cfg
+from slowfast.config.defaults import assert_and_infer_cfg, get_cfg
 from slowfast.datasets.gazelle import Gazelle
 from slowfast.models import build_model
+from slowfast.utils.fixation_metrics import FixationMeter
 from slowfast.utils.meters import GazeEvalMeter
 from slowfast.utils.utils import frame_softmax
+
+import argparse
+import json
+import math
+import os
 
 logger = logging.get_logger(__name__)
 
@@ -74,13 +80,23 @@ def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False, 
     seg_expt, seg_kid, seg_trial, tar_hw = (index_npz[k] for k in ("seg_expt", "seg_kid", "seg_trial", "tar_hw"))
 
     meters = {"all": GazeEvalMeter(len(loader), cfg, split)}
+    fixation_meter = FixationMeter() if cfg.FIXATION.ENABLE else None
     rows = []
     grid = (np.arange(hs) + 0.5) / hs  # heatmap cell centres in crop-normalized units
     with torch.no_grad():
         for it, (inputs, labels, labels_hm, index, meta) in enumerate(loader):
             inputs = [x.cuda(non_blocking=True) for x in inputs]
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cfg.TRAIN.MIXED_PRECISION):
-                preds = model(inputs)
+                if fixation_meter is not None:
+                    outputs = model(inputs, return_fixation=True)
+                    preds = outputs["heatmaps"]
+                    fixation_logits = outputs["fixation_logits"].float()
+                else:
+                    preds = model(inputs)
+            fixation_probabilities = None
+            if fixation_meter is not None:
+                fixation_meter.update(fixation_logits, meta["fixation"], index)
+                fixation_probabilities = fixation_logits.sigmoid().cpu().numpy()
             preds = frame_softmax(preds.float(), temperature=2)  # B,1,T,H,W
 
             # Metrics exactly as in eval_epoch (min-max rescaled heatmaps).
@@ -114,9 +130,11 @@ def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False, 
                 to_x = lambda u: (x0 + u * cw) / w
                 to_y = lambda v: (y0 + v * ch) / h
                 p = np.stack([ax[b], ay[b], cx[b], cy[b], flat[b].max(-1)], 1)  # T,5 at the sampled frames
+                if fixation_probabilities is not None:
+                    p = np.concatenate([p, fixation_probabilities[b, :, None]], axis=1)
                 if interp_span:  # every frame of the span, predictions interpolated between sampled frames
                     ts = np.arange(ds._clip_span)
-                    p = np.stack([np.interp(ts, ds._sample_offsets, p[:, k]) for k in range(5)], 1)
+                    p = np.stack([np.interp(ts, ds._sample_offsets, p[:, k]) for k in range(p.shape[1])], 1)
                     fidx = ds._clip_start[ci] + ts
                     gt, lab = ds._gaze[fidx], ds._labelled[fidx]
                 else:
@@ -125,7 +143,9 @@ def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False, 
                     rows.append((ci, t, seg_expt[seg], seg_kid[seg], seg_trial[seg], meta["path"][b].split("frames/")[-1],
                                  int(ds._frame_num[fidx[t]]), 0 if lab[t] else -1, w, h, x0, y0, cw, ch,
                                  gt[t, 0] if lab[t] else np.nan, gt[t, 1] if lab[t] else np.nan,
-                                 to_x(p[t, 0]), to_y(p[t, 1]), to_x(p[t, 2]), to_y(p[t, 3]), p[t, 4]))
+                                 to_x(p[t, 0]), to_y(p[t, 1]), to_x(p[t, 2]), to_y(p[t, 3]), p[t, 4])
+                                + ((p[t, 5], int(ds._fixation[fidx[t]]))
+                                   if fixation_probabilities is not None else ()))
             if (it + 1) % 50 == 0:
                 logger.info(f"{split}: {it + 1}/{len(loader)} batches")
     if heatmaps is not None:
@@ -134,9 +154,13 @@ def predict_split(cfg, model, split, out_dir, num_workers, save_heatmaps=False, 
     cols = ["clip", "t", "expt", "kid", "trial", "tar", "frame_num", "label_type", "img_w", "img_h",
             "crop_x0", "crop_y0", "crop_w", "crop_h", "gt_x", "gt_y", "pred_x", "pred_y",
             "pred_com_x", "pred_com_y", "pred_peak"]
+    if fixation_meter is not None:
+        cols += ["pred_fix", "fix_label"]
     df = pd.DataFrame(rows, columns=cols).sort_values(["clip", "t"])
     df.to_csv(os.path.join(out_dir, "frames.csv.gz"), index=False, float_format="%.5g")
     metrics = {k: m.get_epoch_stats() for k, m in meters.items()}
+    if fixation_meter is not None:
+        metrics["fixation"] = fixation_meter.summarize()
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2, default=float)
     logger.info(f"{split}: {json.dumps(metrics['all'], default=float)}")
@@ -160,12 +184,15 @@ def main():
     cfg.merge_from_file(args.cfg)
     cfg.merge_from_list(args.opts)
     cfg.NUM_GPUS = 1
+    cfg.TRAIN.ENABLE = False
+    cfg.TEST.CHECKPOINT_FILE_PATH = args.ckpt
+    cfg = assert_and_infer_cfg(cfg)
     os.makedirs(args.out, exist_ok=True)
     logging.setup_logging(args.out)
     logger.info(f"checkpoint {args.ckpt}; index {cfg.GAZELLE.INDEX_DIR}")
 
     model = build_model(cfg)
-    cu.load_checkpoint(args.ckpt, model, data_parallel=False)
+    cu.load_test_checkpoint(cfg, model)
     model.eval()
     for split in args.splits:
         predict_split(cfg, model, split, os.path.join(args.out, split), args.workers, args.save_heatmaps, args.interp_span)
