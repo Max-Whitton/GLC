@@ -4,6 +4,8 @@
 """Configs."""
 from fvcore.common.config import CfgNode
 
+import math
+
 from . import custom_config
 
 # -----------------------------------------------------------------------------
@@ -635,7 +637,15 @@ _C.LORA.DROPOUT = 0.0
 _C.LORA.TARGETS = ["attn.qkv", "attn.proj", "mlp.fc1", "mlp.fc2"]
 
 # Parameters (name substrings) that stay fully trainable besides the LoRA weights.
-_C.LORA.TRAINABLE = ["patch_embed", "global_embed", "pos_embed", "norm", "classifier"]
+_C.LORA.TRAINABLE = [
+    "patch_embed", "global_embed", "pos_embed", "norm", "classifier", "fixation_head",
+]
+
+# Optional per-frame auxiliary classification; gaze supervision is unchanged.
+_C.FIXATION = CfgNode()
+_C.FIXATION.ENABLE = False
+_C.FIXATION.LOSS_WEIGHT = 1.0
+_C.FIXATION.POS_WEIGHT = 1.0
 
 
 # ---------------------------------------------------------------------------- #
@@ -656,7 +666,7 @@ _C.GAZELLE.VAL_SPLITS = ["val_chunk", "val_kid", "val_exp"]
 
 _C.GAZELLE.TEST_SPLIT = "val_chunk"
 
-# Only frames with label type 0 (fixation) contribute to the training loss.
+# Only frames with label type 0 (observed gaze) contribute to the heatmap loss.
 _C.GAZELLE.MASK_LOSS = True
 
 # Shared standalone metric implementation and original ROI annotations.
@@ -1010,6 +1020,19 @@ custom_config.add_custom_config(_C)
 
 
 def assert_and_infer_cfg(cfg):
+    if cfg.FIXATION.ENABLE:
+        if cfg.MODEL.MODEL_NAME != "GLC_Gaze":
+            raise ValueError("FIXATION.ENABLE requires MODEL.MODEL_NAME GLC_Gaze")
+        for name in ("LOSS_WEIGHT", "POS_WEIGHT"):
+            value = getattr(cfg.FIXATION, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"FIXATION.{name} must be finite and positive")
+        if cfg.TRAIN.ENABLE and (
+            cfg.TRAIN.DATASET != "gazelle" or cfg.MIXUP.ENABLE or cfg.DETECTION.ENABLE
+        ):
+            raise ValueError(
+                "Fixation training requires the Gazelle adapter, without mixup or detection"
+            )
     # BN assertions.
     if cfg.BN.USE_PRECISE_STATS:
         assert cfg.BN.NUM_BATCHES_PRECISE >= 0

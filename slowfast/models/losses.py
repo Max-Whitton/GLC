@@ -2,10 +2,34 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 
 """Loss functions."""
-import ipdb
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+import ipdb
+from typing import Tuple
+
+
+def masked_fixation_bce(
+    logits: torch.Tensor, targets: torch.Tensor, pos_weight: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return BCE scaled for DDP's global valid-frame mean, and global label count."""
+    if logits.shape != targets.shape:
+        raise ValueError(f"Fixation shape mismatch: logits {logits.shape}, targets {targets.shape}")
+    if not ((targets == -1) | (targets == 0) | (targets == 1)).all():
+        raise ValueError("Fixation targets must be -1 (unknown), 0, or 1")
+    valid = targets >= 0
+    count = valid.sum()
+    world_size = 1
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        world_size = torch.distributed.get_world_size()
+        torch.distributed.all_reduce(count)
+    # Empty selection still connects the head to backward on ranks without labels.
+    loss_sum = F.binary_cross_entropy_with_logits(
+        logits.float()[valid], targets.float()[valid],
+        pos_weight=logits.new_tensor(pos_weight, dtype=torch.float32), reduction="sum",
+    )
+    return loss_sum * world_size / count.clamp(min=1), count
 
 
 class SoftTargetCrossEntropy(nn.Module):

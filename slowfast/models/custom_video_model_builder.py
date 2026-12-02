@@ -1641,6 +1641,8 @@ class GLC_Gaze(nn.Module):
             setattr(self, f'decode_block{i+1}', decoder_block)
 
         self.classifier = nn.Conv3d(96, 1, kernel_size=1)
+        if cfg.FIXATION.ENABLE:
+            self.fixation_head = nn.Linear(96, 1)
 
         # Initialization
         if self.sep_pos_embed:
@@ -1679,7 +1681,9 @@ class GLC_Gaze(nn.Module):
         else:
             return {}
 
-    def forward(self, x, return_glc=False):
+    def forward(self, x, return_glc=False, return_fixation=False):
+        if return_fixation and not self.cfg.FIXATION.ENABLE:
+            raise ValueError("return_fixation requires FIXATION.ENABLE")
         inpt = x[0]  # size (B, 3, 8, 256, 256)
         x = self.patch_embed(inpt)  # size (B, 16384, 96)  16384 = 4*64*64
 
@@ -1752,8 +1756,17 @@ class GLC_Gaze(nn.Module):
         en_feat = en_feat.reshape(en_feat.size(0), *thw, en_feat.size(2)).permute(0, 4, 1, 2, 3)
         feat = feat + F.interpolate(en_feat, size=(thw[0]*2, thw[1], thw[2]), mode='trilinear')
 
+        fixation_logits = None
+        if return_fixation:
+            fixation_logits = self.fixation_head(feat.mean(dim=(-2, -1)).transpose(1, 2))
+            fixation_logits = fixation_logits.squeeze(-1)
         feat = self.classifier(feat)
 
+        if return_fixation:
+            outputs = {"heatmaps": feat, "fixation_logits": fixation_logits}
+            if return_glc:
+                outputs["glc"] = glc
+            return outputs
         if not return_glc:
             return feat
         else:

@@ -134,11 +134,23 @@ def build_split(split, annotations_dir, tars, max_gap, gaze_frames):
         for c in ijson.items(f, "item", use_float=True):
             subject = c["subject_dir"].replace("\\", "/").rstrip("/").split("/")[-1]
             frames = c["frames"]
+            fixation = []
+            for frame in frames:
+                value = frame.get("fixation")
+                if value is not None and (
+                    not isinstance(value, (int, bool)) or value not in (0, 1)
+                ):
+                    raise ValueError(
+                        f"{split}: invalid fixation {value!r} in {subject}, "
+                        f"trial {c['trial_id']}, frame {frame['frame_num']}"
+                    )
+                fixation.append(-1 if value is None else value)
             groups[(c["expt_id"], subject, c["trial_id"])].append((
                 c["kid_id"],
                 np.array([fr["frame_num"] for fr in frames], np.int64),
                 np.array([np.nan if fr["gaze_x"] is None else fr["gaze_x"] for fr in frames], np.float64),
                 np.array([np.nan if fr["gaze_y"] is None else fr["gaze_y"] for fr in frames], np.float64),
+                np.array(fixation, np.int8),
             ))
 
     tar_names = sorted({tar_key(e, s) for e, s, _ in groups if tar_key(e, s) in tars})
@@ -146,11 +158,13 @@ def build_split(split, annotations_dir, tars, max_gap, gaze_frames):
 
     st = defaultdict(int)
     seg_tar, seg_start, seg_len, seg_expt, seg_kid, seg_trial = [], [], [], [], [], []
-    out_fn, out_off, out_nb, out_gaze = [], [], [], []
+    out_fn, out_off, out_nb, out_gaze, out_fixation = [], [], [], [], []
     n_out = 0
     for (expt, subject, trial), cs in sorted(groups.items()):
-        fn, gx, gy = (np.concatenate([c[i] for c in cs]) for i in (1, 2, 3))
+        fn, gx, gy, fx = (np.concatenate([c[i] for c in cs]) for i in (1, 2, 3, 4))
         st["frames"] += len(fn)
+        for value, name in ((1, "positive"), (0, "negative"), (-1, "unknown")):
+            st[f"fixation_{name}_source"] += int((fx == value).sum())
         key = tar_key(expt, subject)
         if key not in tars:
             st["dropped_no_tar"] += len(fn)
@@ -158,10 +172,22 @@ def build_split(split, annotations_dir, tars, max_gap, gaze_frames):
         t = tars[key]
 
         order = np.argsort(fn, kind="stable")
-        fn, gx, gy = fn[order], gx[order], gy[order]
+        fn, gx, gy, fx = fn[order], gx[order], gy[order], fx[order]
         dup = np.r_[False, fn[1:] == fn[:-1]]
         st["dropped_duplicate"] += int(dup.sum())
+        if len(fn):
+            starts = np.flatnonzero(~dup)
+            maximum = np.maximum.reduceat(fx, starts)
+            minimum = np.minimum.reduceat(np.where(fx < 0, 2, fx), starts)
+            conflict = (minimum != 2) & (maximum != minimum)
+            if conflict.any():
+                frame = fn[starts[np.flatnonzero(conflict)[0]]]
+                raise ValueError(
+                    f"{split}: conflicting fixation labels in {subject}, trial {trial}, frame {frame}"
+                )
+            fx = maximum
         fn, gx, gy = fn[~dup], gx[~dup], gy[~dup]
+        fixation = dict(zip(fn.tolist(), fx.tolist()))
 
         null = ~(np.isfinite(gx) & np.isfinite(gy))
         in_tar = np.isin(fn, t["frame_num"])
@@ -196,6 +222,7 @@ def build_split(split, annotations_dir, tars, max_gap, gaze_frames):
             out_off.append(t["offset"][pos])
             out_nb.append(t["nbytes"][pos])
             out_gaze.append(seg_gaze)
+            out_fixation.append(np.array([fixation.get(int(f), -1) for f in seg_fn], np.int8))
 
     cat = lambda xs, dt, shape=(0,): np.concatenate(xs).astype(dt) if xs else np.zeros(shape, dt)
     index = dict(
@@ -206,6 +233,7 @@ def build_split(split, annotations_dir, tars, max_gap, gaze_frames):
         seg_kid=np.array(seg_kid, np.int64), seg_trial=np.array(seg_trial, np.int32),
         frame_num=cat(out_fn, np.int32), offset=cat(out_off, np.int64),
         nbytes=cat(out_nb, np.int32), gaze=cat(out_gaze, np.float32, (0, 2)),
+        fixation=cat(out_fixation, np.int8),
     )
     st["segment_frames"] = int(n_out)
     st["segments"] = len(seg_len)
@@ -242,6 +270,13 @@ def main():
         lens = index["seg_len"]
         st["clips_upper_bound"] = int((lens // args.clip_frames).sum())
         st["frames_in_clip_segments"] = int(lens[lens >= args.clip_frames].sum())
+        for value, name in ((1, "positive"), (0, "negative"), (-1, "unknown")):
+            st[f"fixation_{name}"] = int((index["fixation"] == value).sum())
+            st[f"fixation_{name}_clip_segments"] = sum(
+                int((index["fixation"][start:start + length] == value).sum())
+                for start, length in zip(index["seg_start"], lens)
+                if length >= args.clip_frames
+            )
         np.savez(os.path.join(args.out, f"{split}.npz"), **index)
         report["splits"][split] = st
         print(f"{split}: " + ", ".join(f"{k}={v}" for k, v in st.items()))

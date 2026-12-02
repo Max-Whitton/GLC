@@ -94,6 +94,9 @@ def train_epoch(
         with torch.autocast("cuda", dtype=amp_dtype(cfg), enabled=cfg.TRAIN.MIXED_PRECISION):
             if cfg.DETECTION.ENABLE:
                 preds = model(inputs, meta["boxes"])
+            elif cfg.FIXATION.ENABLE:
+                outputs = model(inputs, return_fixation=True)
+                preds = outputs["heatmaps"]
             else:
                 preds = model(inputs)
 
@@ -110,9 +113,21 @@ def train_epoch(
             # KL-Divergence
             preds = frame_softmax(preds, temperature=2)
             if cfg.TRAIN.DATASET == "gazelle" and cfg.GAZELLE.MASK_LOSS:
-                loss = loss_fun(preds, labels_hm, mask=labels[:, :, 2] == 0)  # fixation frames only
+                loss = loss_fun(preds, labels_hm, mask=labels[:, :, 2] == 0)  # observed gaze only
             else:
                 loss = loss_fun(preds, labels_hm)
+            if cfg.FIXATION.ENABLE:
+                heatmap_loss = loss
+                fixation_loss, fixation_frames = losses.masked_fixation_bce(
+                    outputs["fixation_logits"], meta["fixation"].to(preds.device),
+                    pos_weight=cfg.FIXATION.POS_WEIGHT,
+                )
+                loss = heatmap_loss + cfg.FIXATION.LOSS_WEIGHT * fixation_loss
+                if fixation_frames.item() == 0:
+                    logger.warning(
+                        f"No fixation labels at epoch {cur_epoch + 1} iter {cur_iter + 1}; "
+                        "training this batch on heatmaps only"
+                    )
 
         # Skip a step whose loss is not finite on any rank (all ranks must agree,
         # or DDP's gradient all-reduce desynchronizes); abort if it persists.
@@ -202,6 +217,28 @@ def train_epoch(
                     global_step=data_size * cur_epoch + cur_iter,
                 )
 
+        if cfg.FIXATION.ENABLE:
+            components = [heatmap_loss.detach().clone(), fixation_loss.detach().clone()]
+            if du.get_world_size() > 1:
+                components = du.all_reduce(components)
+            component_scalars = {
+                "heatmap_loss": components[0].item(),
+                "fixation_loss": components[1].item(),
+                "fixation_frames": fixation_frames.item(),
+            }
+            train_scalars.update(component_scalars)
+            if du.is_root_proc() and (
+                (cur_iter + 1) % cfg.LOG_PERIOD == 0 or cur_iter + 1 == data_size
+            ):
+                logging.log_json_stats({
+                    "_type": "train_fixation", "epoch": cur_epoch + 1,
+                    "iter": cur_iter + 1, "loss": loss, **component_scalars,
+                })
+            if writer is not None:
+                writer.add_scalars(
+                    {f"Train/{key}": value for key, value in component_scalars.items()},
+                    global_step=data_size * cur_epoch + cur_iter,
+                )
         wb.log_metrics(wandb_run, "train", train_scalars, cur_epoch + 1,
                        step=data_size * cur_epoch + cur_iter)
         train_meter.iter_toc()  # measure all reduce for this meter

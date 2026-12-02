@@ -48,6 +48,10 @@ def apply_lora(model: nn.Module, cfg):
     for n, p in model.named_parameters():
         p.requires_grad = "lora_" in n or any(t in n for t in cfg.LORA.TRAINABLE)
         trainable += p.numel() if p.requires_grad else 0
+    if cfg.FIXATION.ENABLE and cfg.TRAIN.ENABLE and any(
+        not p.requires_grad for p in model.fixation_head.parameters()
+    ):
+        raise ValueError("Fixation head is frozen; include fixation_head in LORA.TRAINABLE")
     total = sum(p.numel() for p in model.parameters())
     logger.info(f"LoRA: wrapped {wrapped} linears (rank {cfg.LORA.RANK}, alpha {cfg.LORA.ALPHA}); "
                 f"trainable {trainable / 1e6:.2f}M / {total / 1e6:.2f}M parameters")

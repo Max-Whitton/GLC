@@ -10,11 +10,11 @@ Each segment contributes len // (NUM_FRAMES * SAMPLING_RATE) clips. Val/test
 use those non-overlapping windows, centred in the segment; training draws each
 clip's start uniformly within its segment.
 
-Label column 2 is the frame type: 0 is a fixation (every labelled frame until
-real fixation labels exist), -1 a frame without gaze (a short gap bridged by
-gazelle_prep.py). Metrics and, with GAZELLE.MASK_LOSS, the loss only use type-0
-frames. Gaze of type -1 frames is linearly interpolated, only so the
-gaze-aware random crop has a position to work with.
+Label column 2 describes gaze availability: 0 is observed gaze, -1 a frame
+without gaze (a short gap bridged by gazelle_prep.py). Metrics and, with
+GAZELLE.MASK_LOSS, the heatmap loss only use type-0 frames. Gaze of type -1
+frames is interpolated for gaze-aware cropping. Independent binary fixation
+targets, when available, are returned in metadata and are never interpolated.
 """
 
 import os
@@ -67,6 +67,21 @@ class Gazelle(torch.utils.data.Dataset):
         self._offset = d["offset"]
         self._nbytes = d["nbytes"]
         self._gaze = d["gaze"]
+        self._fixation = None
+        if self.cfg.FIXATION.ENABLE and self.mode in ("train", "test"):
+            if "fixation" not in d:
+                raise ValueError(f"{path} lacks fixation targets; rebuild with tools/gazelle_prep.py")
+            fixation = d["fixation"]
+            if fixation.shape != self._frame_num.shape or not np.isin(fixation, [-1, 0, 1]).all():
+                raise ValueError(f"{path}: fixation must be frame-aligned with values -1, 0, 1")
+            self._fixation = fixation.astype(np.int8)
+            observed = sum(
+                int((fixation[start:start + length] >= 0).sum())
+                for start, length in zip(self._seg_start, self._seg_len)
+                if length >= self._clip_span
+            )
+            if observed == 0:
+                raise ValueError(f"{path}: no observed fixation labels in clip-eligible segments")
         # Gaps never touch a segment boundary, so interpolating over the flat
         # frame array only ever uses neighbours from the same segment.
         self._labelled = np.isfinite(self._gaze[:, 0])
@@ -168,7 +183,7 @@ class Gazelle(torch.utils.data.Dataset):
         tar, flag = self._tar_paths[tar_id], self._tar_imread_flag[tar_id]
         frames = torch.as_tensor(np.stack([self._read_frame(tar, i, flag) for i in idx]))
 
-        label = np.zeros((self._num_frames, 3), np.float64)  # x, y, type (0 = fixation, -1 = no gaze)
+        label = np.zeros((self._num_frames, 3), np.float64)  # x, y, type (0 = gaze, -1 = no gaze)
         label[:, :2] = self._gaze[idx]
         label[~self._labelled[idx], 2] = -1
 
@@ -200,6 +215,8 @@ class Gazelle(torch.utils.data.Dataset):
         label_hm = torch.as_tensor(label_hm).float()
 
         meta = {"path": tar, "index": self._frame_num[idx].astype(np.int64)}
+        if self._fixation is not None:
+            meta["fixation"] = torch.as_tensor(self._fixation[idx].copy())
         return frames, label, label_hm, index, meta
 
     def __len__(self):
