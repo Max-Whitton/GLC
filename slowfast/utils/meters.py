@@ -532,7 +532,7 @@ class TestGazeMeter(object):
         self.data_timer.pause()
         self.net_timer.reset()
 
-    def finalize_metrics(self):
+    def finalize_metrics(self, fixation_stats=None):
         preds = torch.cat(self.preds, dim=0)
         labels_hm = torch.cat(self.labels_hm, dim=0)
         labels = torch.cat(self.labels, dim=0)
@@ -547,6 +547,8 @@ class TestGazeMeter(object):
             "auc": auc,
             "threshold": threshold
         }
+        if fixation_stats is not None:
+            self.stats["fixation"] = fixation_stats
 
         logging.log_json_stats(self.stats)
 

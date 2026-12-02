@@ -18,6 +18,8 @@ import slowfast.utils.logging as logging
 from slowfast.utils.c2_model_loading import get_name_convert_func
 from slowfast.utils.env import checkpoint_pathmgr as pathmgr
 
+from typing import Mapping, Sequence
+
 logger = logging.get_logger(__name__)
 
 
@@ -196,6 +198,7 @@ def load_checkpoint(
     convert_from_caffe2=False,
     epoch_reset=False,
     clear_name_pattern=(),
+    required_keys=(),
 ):
     """
     Load the checkpoint from the given file. If inflation is True, inflate the
@@ -213,6 +216,7 @@ def load_checkpoint(
         epoch_reset (bool): if True, reset #train iterations from the checkpoint.
         clear_name_pattern (string): if given, this (sub)string will be cleared
             from a layer name if it can be matched.
+        required_keys (tuple): weights that must exist with matching shapes.
     Returns:
         (int): the number of training epoch of the checkpoint.
     """
@@ -288,6 +292,7 @@ def load_checkpoint(
         diff = {d for d in diff if "num_batches_tracked" not in d}
         if len(diff) > 0:
             logger.warn("Not loaded {}".format(diff))
+        _check_required_weights(state_dict, ms.state_dict(), required_keys)
         ms.load_state_dict(state_dict, strict=False)
         epoch = -1
     else:
@@ -315,6 +320,7 @@ def load_checkpoint(
 
             pre_train_dict = checkpoint["model_state"]
             model_dict = ms.state_dict()
+            _check_required_weights(pre_train_dict, model_dict, required_keys)
             # Match pre-trained weights that have same shape as current model.
             pre_train_dict_match = {
                 k: v
@@ -383,6 +389,17 @@ def load_checkpoint(
         else:
             epoch = -1
     return epoch
+
+
+def _check_required_weights(
+    checkpoint_state: Mapping[str, torch.Tensor],
+    model_state: Mapping[str, torch.Tensor],
+    required_keys: Sequence[str],
+) -> None:
+    for key in required_keys:
+        if (key not in checkpoint_state or key not in model_state
+                or checkpoint_state[key].shape != model_state[key].shape):
+            raise ValueError(f"Evaluation checkpoint is missing compatible required weight: {key}")
 
 
 def sub_to_normal_bn(sd):
@@ -491,6 +508,7 @@ def load_test_checkpoint(cfg, model):
     """
     Loading checkpoint logic for testing.
     """
+    required_keys = ("fixation_head.weight", "fixation_head.bias") if cfg.FIXATION.ENABLE else ()
     # Load a checkpoint to test if applicable.
     if cfg.TEST.CHECKPOINT_FILE_PATH != "":
         # If no checkpoint found in MODEL_VIS.CHECKPOINT_FILE_PATH or in the current
@@ -503,10 +521,11 @@ def load_test_checkpoint(cfg, model):
             None,
             inflation=False,
             convert_from_caffe2=cfg.TEST.CHECKPOINT_TYPE == "caffe2",
+            required_keys=required_keys,
         )
     elif has_checkpoint(cfg.OUTPUT_DIR):
         last_checkpoint = get_last_checkpoint(cfg.OUTPUT_DIR)
-        load_checkpoint(last_checkpoint, model, cfg.NUM_GPUS > 1)
+        load_checkpoint(last_checkpoint, model, cfg.NUM_GPUS > 1, required_keys=required_keys)
     elif cfg.TRAIN.CHECKPOINT_FILE_PATH != "":
         # If no checkpoint found in TEST.CHECKPOINT_FILE_PATH or in the current
         # checkpoint folder, try to load checkpoint from
@@ -518,8 +537,11 @@ def load_test_checkpoint(cfg, model):
             None,
             inflation=False,
             convert_from_caffe2=cfg.TRAIN.CHECKPOINT_TYPE == "caffe2",
+            required_keys=required_keys,
         )
     else:
+        if required_keys:
+            raise ValueError("Fixation evaluation requires a trained checkpoint")
         logger.info(
             "Unknown way of loading checkpoint. Using with random initialization, only for debugging."
         )

@@ -9,6 +9,7 @@ import slowfast.utils.distributed as du
 import slowfast.utils.logging as logging
 import slowfast.visualization.wandb_vis as wb
 from slowfast.datasets.gazelle import Gazelle
+from slowfast.utils.fixation_metrics import FixationMeter
 from slowfast.utils.utils import frame_softmax
 
 import importlib.util
@@ -53,7 +54,29 @@ class ValidationWindows(torch.utils.data.Dataset):
                 "seg_start", "seg_len", "seg_tar", "seg_expt", "tar_hw",
                 "tar_path", "frame_num", "gaze",
             )}
+            if cfg.FIXATION.ENABLE:
+                if "fixation" not in archive:
+                    raise ValueError(
+                        f"{split}.npz lacks fixation targets; rebuild with tools/gazelle_prep.py"
+                    )
+                fixation = archive["fixation"]
+                if (fixation.shape != self.index["frame_num"].shape
+                        or not np.isin(fixation, [-1, 0, 1]).all()):
+                    raise ValueError(
+                        f"{split}.npz: fixation must be frame-aligned with values -1, 0, 1"
+                    )
+                self.index["fixation"] = fixation.astype(np.int8)
         eligible = np.flatnonzero(self.index["seg_len"] >= 64)
+        if cfg.FIXATION.ENABLE and not any(
+            np.any(self.index["fixation"][
+                self.index["seg_start"][segment]:
+                self.index["seg_start"][segment] + self.windowing.retained_length(
+                    int(self.index["seg_len"][segment])
+                )
+            ] >= 0)
+            for segment in eligible
+        ):
+            raise ValueError(f"{split}.npz: no observed fixation labels in retained validation frames")
         self.selection = eligible[du.get_rank()::du.get_world_size()]
         self.records: List[Tuple[int, int, int, int]] = []
         for segment in self.selection:
@@ -81,7 +104,7 @@ class ValidationWindows(torch.utils.data.Dataset):
         indices = self.index["seg_start"][segment] + positions
         tar = self.index["seg_tar"][segment]
         gaze = self.index["gaze"][indices]
-        return {
+        result = {
             "indices": indices,
             "gaze": gaze,
             "gaze_valid": self.metrics.gaze_validity(gaze),
@@ -90,6 +113,9 @@ class ValidationWindows(torch.utils.data.Dataset):
             "tar_ids": np.full(len(indices), tar),
             "frame_numbers": self.index["frame_num"][indices],
         }
+        if "fixation" in self.index:
+            result["fixation"] = self.index["fixation"][indices]
+        return result
 
     def all_metadata(self) -> Iterator[Dict[str, np.ndarray]]:
         for segment in self.selection:
@@ -131,10 +157,20 @@ class ValidationMetrics:
         self.heatmap: Optional[Dict[str, Any]] = None
         self.judd: Optional[Dict[str, Any]] = None
         self.points: Dict[str, Any] = {}
+        self.fixation = FixationMeter() if dataset.cfg.FIXATION.ENABLE else None
         self.frames, self.fallback, self.skipped_angular = 0, 0, 0
 
-    def update(self, segment: int, positions: np.ndarray, maps: np.ndarray) -> None:
+    def update(
+        self, segment: int, positions: np.ndarray, maps: np.ndarray,
+        fixation_probabilities: Optional[np.ndarray] = None,
+    ) -> None:
         meta = self.dataset.metadata(segment, positions)
+        if self.fixation is not None:
+            if fixation_probabilities is None:
+                raise ValueError("Fixation validation requires blended per-frame probabilities")
+            self.fixation.update_probabilities(
+                torch.from_numpy(fixation_probabilities), torch.from_numpy(meta["fixation"])
+            )
         valid, gaze = meta["gaze_valid"], meta["gaze"]
         metric = self.metrics
         targets = metric.target_heatmaps(gaze, valid)
@@ -174,6 +210,7 @@ class ValidationMetrics:
             "heatmap": self.heatmap, "judd": self.judd, "points": self.points,
             "frames": self.frames, "fallback": self.fallback,
             "skipped_angular": self.skipped_angular,
+            "fixation": self.fixation.state() if self.fixation is not None else None,
         }
 
     def summarize(self, states: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -181,7 +218,10 @@ class ValidationMetrics:
         heatmap: Optional[Dict[str, Any]] = None
         judd: Optional[Dict[str, Any]] = None
         points: Dict[str, Any] = {}
+        fixation = FixationMeter() if self.fixation is not None else None
         for state in states:
+            if fixation is not None:
+                fixation.merge(state["fixation"])
             if state["heatmap"] is not None:
                 heatmap = metric.merge_heatmap_stats(heatmap, state["heatmap"])
                 judd = metric.merge_mean_results(judd, state["judd"], "auc_judd")
@@ -192,13 +232,16 @@ class ValidationMetrics:
         if heatmap is None or not heatmap["frames"]:
             raise ValueError(f"Validation split {self.dataset.split} has no valid gaze frames")
         result = metric.finalize_heatmap_stats(heatmap)
-        return {
+        stats = {
             "heatmap": {key: value for key, value in result.items() if key not in ("curves", "roc")},
             "auc_judd": judd, "points": points,
             "retained_frames": sum(state["frames"] for state in states),
             "zero_mass_fallback_frames": sum(state["fallback"] for state in states),
             "skipped_unknown_fov_frames": sum(state["skipped_angular"] for state in states),
         }
+        if fixation is not None:
+            stats["fixation"] = fixation.summarize()
+        return stats
 
 
 def build_validation(cfg: CfgNode) -> Dict[str, Tuple[torch.utils.data.DataLoader, None]]:
@@ -236,37 +279,65 @@ def evaluate(
         for buffer in network.buffers():
             torch.distributed.broadcast(buffer, src=0)
     accumulator, current, next_position = None, None, 0
+    fixation_accumulator = None
     for iteration, (inputs, items) in enumerate(loader):
         if cfg.NUM_GPUS:
             inputs = inputs.cuda(non_blocking=True)
         with torch.autocast("cuda", dtype={"float16": torch.float16, "bfloat16": torch.bfloat16}[
             cfg.TRAIN.MIXED_PRECISION_DTYPE
         ], enabled=cfg.TRAIN.MIXED_PRECISION and cfg.NUM_GPUS > 0):
-            logits = network([inputs])
+            if cfg.FIXATION.ENABLE:
+                outputs = network([inputs], return_fixation=True)
+                logits = outputs["heatmaps"]
+                fixation_logits = outputs["fixation_logits"].float()
+                if fixation_logits.shape != (len(items), 64):
+                    raise ValueError(
+                        f"Dense validation expected [B,64] fixation logits, got {fixation_logits.shape}"
+                    )
+                if not torch.isfinite(fixation_logits).all():
+                    raise ValueError("Non-finite fixation logits during validation")
+                fixation_probabilities = fixation_logits.sigmoid().cpu().numpy()
+            else:
+                logits = network([inputs])
         maps = frame_softmax(logits.float(), temperature=2)[:, 0].cpu().numpy()
         if maps.shape != (len(items), 64, 64, 64):
             raise ValueError(f"Dense validation expected [B,64,64,64] maps, got {maps.shape}")
-        for item, values in zip(items.tolist(), maps):
+        for row, (item, values) in enumerate(zip(items.tolist(), maps)):
             segment, start, ordinal, count = dataset.records[item]
             if segment != current:
                 if accumulator is not None:
                     raise ValueError("Validation sequence changed before final window")
                 current, next_position = segment, 0
                 accumulator = dataset.windowing.WindowAccumulator()
+                if cfg.FIXATION.ENABLE:
+                    fixation_accumulator = dataset.windowing.WindowAccumulator()
             if accumulator is None:
                 raise ValueError("Validation window has no active sequence accumulator")
-            accumulator.add(start + np.arange(64), values,
-                            dataset.windowing.window_weights(ordinal, count, np.arange(64)))
+            indices = start + np.arange(64)
+            weights = dataset.windowing.window_weights(ordinal, count, np.arange(64))
+            accumulator.add(indices, values, weights)
             last = ordinal + 1 == count
             positions, blended = accumulator.pop_before(start + (64 if last else 32))
             if not np.array_equal(positions, np.arange(next_position, positions[-1] + 1)):
                 raise ValueError("Missing or duplicate finalized validation frames")
-            scorer.update(segment, positions, blended)
+            if cfg.FIXATION.ENABLE:
+                if fixation_accumulator is None:
+                    raise ValueError("Validation window has no active fixation accumulator")
+                fixation_accumulator.add(indices, fixation_probabilities[row], weights)
+                fixation_positions, blended_fixation = fixation_accumulator.pop_before(
+                    start + (64 if last else 32)
+                )
+                if not np.array_equal(fixation_positions, positions):
+                    raise ValueError("Fixation and heatmap validation frames are misaligned")
+                scorer.update(segment, positions, blended, blended_fixation)
+            else:
+                scorer.update(segment, positions, blended)
             next_position = int(positions[-1]) + 1
             if last:
                 if next_position != dataset.windowing.retained_length(int(dataset.index["seg_len"][segment])):
                     raise ValueError("Validation did not cover the retained sequence")
                 accumulator = None
+                fixation_accumulator = None
         if du.is_root_proc() and (iteration + 1) % cfg.LOG_PERIOD == 0:
             logger.info(f"Validation {dataset.split}: {iteration + 1}/{len(loader)} batches")
     if accumulator is not None:
@@ -289,6 +360,9 @@ def evaluate(
         scalars["auc_judd"] = stats["auc_judd"]["auc_judd"]
         scalars.update({name: value[ValidationMetrics.POINT_NAMES[name]]
                         for name, value in stats["points"].items()})
+        if cfg.FIXATION.ENABLE:
+            scalars.update({f"fixation/{key}": value
+                            for key, value in stats["fixation"].items()})
         if writer is not None:
             writer.add_scalars({f"Val/{dataset.split}/{key}": value
                                 for key, value in scalars.items() if value is not None},

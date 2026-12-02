@@ -3,21 +3,24 @@
 
 """Multi-view test a video classification model."""
 import numpy as np
-import os
-import pickle
 import torch
 
 import slowfast.utils.checkpoint as cu
 import slowfast.utils.distributed as du
 import slowfast.utils.logging as logging
-import slowfast.utils.misc as misc
 import slowfast.utils.metrics as metrics
+import slowfast.utils.misc as misc
 import slowfast.visualization.tensorboard_vis as tb
 from slowfast.datasets import loader
 from slowfast.models import build_model
 from slowfast.utils.env import pathmgr
-from slowfast.utils.meters import AVAMeter, TestMeter, TestGazeMeter
+from slowfast.utils.fixation_metrics import FixationMeter
+from slowfast.utils.meters import AVAMeter, TestGazeMeter, TestMeter
 from slowfast.utils.utils import frame_softmax
+
+import json
+import os
+import pickle
 
 logger = logging.get_logger(__name__)
 
@@ -45,6 +48,7 @@ def perform_test(test_loader, model, test_meter, cfg, writer=None):
     """
     # Enable eval mode.
     model.eval()
+    fixation_meter = FixationMeter() if cfg.FIXATION.ENABLE else None
     test_meter.iter_tic()
 
     for cur_iter, (inputs, labels, labels_hm, video_idx, meta) in enumerate(test_loader):
@@ -88,7 +92,15 @@ def perform_test(test_loader, model, test_meter, cfg, writer=None):
             test_meter.log_iter_stats(None, cur_iter)
         else:
             # Perform the forward pass.
-            preds = model(inputs)
+            if fixation_meter is not None:
+                outputs = model(inputs, return_fixation=True)
+                preds = outputs["heatmaps"]
+                fixation_logits = outputs["fixation_logits"]
+                if "fixation" not in meta:
+                    raise ValueError("Fixation evaluation requires frame-aligned meta['fixation']")
+                fixation_targets = meta["fixation"].to(fixation_logits.device)
+            else:
+                preds = model(inputs)
             # preds, glc = model(inputs, return_glc=True)  # used to visualization glc correlation
 
             preds = frame_softmax(preds, temperature=2)  # KLDiv
@@ -96,6 +108,13 @@ def perform_test(test_loader, model, test_meter, cfg, writer=None):
             # Gather all the predictions across all the devices to perform ensemble.
             if cfg.NUM_GPUS > 1:
                 preds, labels, labels_hm, video_idx = du.all_gather([preds, labels, labels_hm, video_idx])
+                if fixation_meter is not None:
+                    fixation_logits, fixation_targets = du.all_gather(
+                        [fixation_logits, fixation_targets]
+                    )
+
+            if fixation_meter is not None:
+                fixation_meter.update(fixation_logits, fixation_targets, video_idx)
 
             # PyTorch
             if cfg.NUM_GPUS:  # compute on cpu
@@ -137,7 +156,17 @@ def perform_test(test_loader, model, test_meter, cfg, writer=None):
 
             logger.info("Successfully saved prediction results to {}".format(save_path))
 
-    test_meter.finalize_metrics()
+    if fixation_meter is not None:
+        fixation_stats = fixation_meter.summarize()
+        test_meter.finalize_metrics(fixation_stats=fixation_stats)
+        if writer is not None:
+            writer.add_scalars(
+                {f"Test/fixation/{key}": value for key, value in fixation_stats.items()
+                 if value is not None},
+                global_step=0,
+            )
+    else:
+        test_meter.finalize_metrics()
     return test_meter
 
 
@@ -149,6 +178,8 @@ def test(cfg):
             slowfast/config/defaults.py
     """
     # Set up environment.
+    if cfg.FIXATION.ENABLE and (cfg.TEST.DATASET != "gazelle" or cfg.DETECTION.ENABLE):
+        raise ValueError("Fixation evaluation requires the Gazelle gaze dataset")
     du.init_distributed_training(cfg)
     # Set random seed from configs.
     np.random.seed(cfg.RNG_SEED)
@@ -194,6 +225,9 @@ def test(cfg):
 
     # Perform multi-view test on the entire dataset.
     test_meter = perform_test(test_loader, model, test_meter, cfg, writer)
+    if not cfg.DETECTION.ENABLE and du.is_root_proc():
+        with pathmgr.open(os.path.join(cfg.OUTPUT_DIR, "metrics.json"), "w") as stream:
+            json.dump(test_meter.stats, stream, indent=2, allow_nan=False)
     if writer is not None:
         writer.close()
 
