@@ -1,0 +1,58 @@
+# GPU tasks for dev_chain_ls6.sbatch, run in this order (one gpu-a100-dev node at a time, 2 h per job).
+# <id> <type> <args>. Types: glc MODEL SPLIT | rosetta | gazeflow SPLIT. Every task resumes after a time-out.
+# Finished ids are marked in dev_chain/done/, failed ones in dev_chain/failed/ (delete the marker to retry).
+# When a task finishes, its CPU scoring job is submitted to the normal queue.
+glc-vjepa-val_kid        glc vjepa    val_kid
+glc-fixhead2-val_kid     glc fixhead2 val_kid
+glc-zeroshot-val_kid     glc zeroshot val_kid
+glc-ft64-val_kid         glc ft64     val_kid
+glc-vjepa-val_exp        glc vjepa    val_exp
+glc-fixhead2-val_exp     glc fixhead2 val_exp
+glc-zeroshot-val_exp     glc zeroshot val_exp
+glc-ft64-val_exp         glc ft64     val_exp
+glc-vjepa-val_chunk      glc vjepa    val_chunk
+glc-fixhead2-val_chunk   glc fixhead2 val_chunk
+glc-zeroshot-val_chunk   glc zeroshot val_chunk
+glc-ft64-val_chunk       glc ft64     val_chunk
+rosetta-embed            rosetta
+# (dropped 2026-11-11: user already did GazeFlow val_exp/val_chunk) gazeflow-val_exp         gazeflow val_exp
+# gazeflow-val_chunk       gazeflow val_chunk
+train-speech-ortho-ref   train speech_ortho_ref
+
+# Three-set eval (2026-11-18, HANDOFF_LS6.md section 6): paths only; v64 waits for its checkpoint (exit 99 = skipped until ready)
+3sets-vjepaL-sampled-val_kid       paths vjepaL   val_kid   sampled
+3sets-unfrozen-sampled-val_kid     paths unfrozen val_kid   sampled
+3sets-speech-sampled-val_kid       paths speech   val_kid   sampled
+3sets-vjepaL-sampled-val_exp       paths vjepaL   val_exp   sampled
+3sets-unfrozen-sampled-val_exp     paths unfrozen val_exp   sampled
+3sets-speech-sampled-val_exp       paths speech   val_exp   sampled
+3sets-vjepaL-sampled-val_chunk     paths vjepaL   val_chunk sampled
+3sets-unfrozen-sampled-val_chunk   paths unfrozen val_chunk sampled
+3sets-speech-sampled-val_chunk     paths speech   val_chunk sampled
+3sets-vjepaL-tiled-val_kid         paths vjepaL   val_kid   tiled
+3sets-unfrozen-tiled-val_kid       paths unfrozen val_kid   tiled
+3sets-speech-tiled-val_kid         paths speech   val_kid   tiled
+3sets-vjepaL-tiled-val_exp         paths vjepaL   val_exp   tiled
+3sets-unfrozen-tiled-val_exp       paths unfrozen val_exp   tiled
+3sets-speech-tiled-val_exp         paths speech   val_exp   tiled
+3sets-vjepaL-tiled-val_chunk       paths vjepaL   val_chunk tiled
+3sets-unfrozen-tiled-val_chunk     paths unfrozen val_chunk tiled
+3sets-speech-tiled-val_chunk       paths speech   val_chunk tiled
+3sets-v64-sampled-val_kid          paths v64      val_kid   sampled
+3sets-v64-sampled-val_exp          paths v64      val_exp   sampled
+3sets-v64-sampled-val_chunk        paths v64      val_chunk sampled
+
+# Three-set eval of the KL-on-fixation-frames run (klfix, 2026-11-19); waits (exit 99) for its checkpoint on /work2
+3sets-klfix-sampled-val_kid        paths klfix    val_kid   sampled
+3sets-klfix-sampled-val_exp        paths klfix    val_exp   sampled
+3sets-klfix-sampled-val_chunk      paths klfix    val_chunk sampled
+3sets-klfix-tiled-val_kid          paths klfix    val_kid   tiled
+3sets-klfix-tiled-val_exp          paths klfix    val_exp   tiled
+3sets-klfix-tiled-val_chunk        paths klfix    val_chunk tiled
+# Three-set eval of the fine-tuned-encoder run (ftenc, 2026-12-02); waits (exit 99) for its checkpoint on /work2
+3sets-ftenc-sampled-val_kid        paths ftenc    val_kid   sampled
+3sets-ftenc-sampled-val_exp        paths ftenc    val_exp   sampled
+3sets-ftenc-sampled-val_chunk      paths ftenc    val_chunk sampled
+3sets-ftenc-tiled-val_kid          paths ftenc    val_kid   tiled
+3sets-ftenc-tiled-val_exp          paths ftenc    val_exp   tiled
+3sets-ftenc-tiled-val_chunk        paths ftenc    val_chunk tiled

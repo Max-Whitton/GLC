@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gaze_eval"
+version = "0.1.0"
+description = "Gazelle gaze-path evaluation: fixation tIoU F1/AUC with detector sweep, and dynamics metrics"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy", "pandas", "opencv-python-headless"]
+# The Neon fixation detector is imported from the fixation/ checkout (FIXATION_SRC); its own dependencies
+# (more_itertools, rich, ...) are in the fixation env.
+
+[project.scripts]
+gaze-eval = "gaze_eval.cli:main"
+
+[tool.setuptools]
+packages = ["gaze_eval"]
