@@ -713,6 +713,9 @@ _C.VJEPA.CHECKPOINT = "/work2/11913/maxwh/stampede3/GazeFlow/checkpoints/vjepa2_
 
 # Key of the encoder weights in a full checkpoint (Meta's torch.hub loader uses ema_encoder for 2.1).
 _C.VJEPA.CHECKPOINT_KEY = "ema_encoder"
+# False: build the encoder without V-JEPA 2.1's modality embeddings and image patch embedding, for encoder
+# checkpoints saved without them (weights/vjepa_finetuned, 2026-12-02). Video input then gets no video_mod_embed.
+_C.VJEPA.MODALITY_EMBEDDING = True
 
 # Encoder architecture in slowfast/models/vjepa2_1/vision_transformer.py.
 _C.VJEPA.ARCH = "vit_large"

@@ -54,7 +54,8 @@ def load_vjepa_encoder(cfg):
         use_sdpa=True,
         uniform_power=False,
         use_rope=True,
-        img_temporal_dim_size=1,
+        img_temporal_dim_size=1 if cfg.VJEPA.MODALITY_EMBEDDING else None,
+        modality_embedding=cfg.VJEPA.MODALITY_EMBEDDING,  # off: no image path / modality tokens (e.g. LoRA fine-tunes saved without them)
         interpolate_rope=True,
         out_layers=list(cfg.VJEPA.OUT_LAYERS),
     )
