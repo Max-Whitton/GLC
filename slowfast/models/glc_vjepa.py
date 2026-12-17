@@ -276,7 +276,7 @@ class GLC_VJEPA(nn.Module):
         if self.fusion is not None:  # audio: dict wave (B, L), length (B,), centers (B, T/2), valid (B,) (meta["audio"])
             assert audio is not None
             with torch.no_grad(), torch.autocast("cuda", enabled=False):
-                out = self.audio_encoder(wavs=audio["wave"].float(), wav_lengths=audio["length"].clamp_min(400))
+                out = self.audio_encoder(wavs=audio["wave"].float(), wav_lengths=audio["length"].clamp_min(16000))  # clips without audio: 1 s of the zero padding (masked by valid); USAD needs >= 3 fbank frames
             local, self.last_audio_keep = self.fusion(x[:, 1:], out["hidden_states"], out["x_padding_mask"],
                                                       audio["centers"].float(), audio["valid"].bool())
             x = torch.cat([x[:, :1], local], dim=1)
