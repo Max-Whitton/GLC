@@ -674,6 +674,48 @@ _C.GAZELLE.KL_FIX_LABELS_DIR = ""
 _C.GAZELLE.UTTERANCES = False
 _C.GAZELLE.FRAMES_PER_GPU = 64
 
+# Face-landmark masks (user request 2026-12-07): folder of <split>.npz from runs/retinaface/rf_index.py, aligned
+# with INDEX_DIR's frame rows (RetinaFace, serengil/retinaface, on every frame). When set, the dataset draws per
+# frame an integer mask, after the same scale / crop / flip as the gaze: 0 background, 1 right eye, 2 left eye,
+# 3 nose, 4 mouth right, 5 mouth left (the face's own right/left; swapped on a horizontal flip so they keep
+# that meaning), one pixel per landmark of every face with score >= FACE_MIN_SCORE (higher score drawn last).
+# It is returned as meta["face_mask"], uint8 (T, S, S), S = FACE_MASK_SIZE or, if 0, DATA.HEATMAP_SIZE.
+_C.GAZELLE.FACE_DIR = ""
+_C.GAZELLE.FACE_MASK_SIZE = 0
+_C.GAZELLE.FACE_MIN_SCORE = 0.9
+
+# Hand keypoints (user request 2026-12-14): folder of <split>.npz from runs/vhpot/vh_index.py (V-HPOT, HOT3D weights,
+# on every frame), aligned with INDEX_DIR's frame rows. When set, the same mask (meta["face_mask"]) also holds the
+# hands: ids 6-11 left hand, 12-17 right hand (wrist, thumb, index, middle, ring, little finger; swapped on a flip),
+# one pixel per keypoint with heatmap peak >= HAND_MIN_CONF, of each hand with presence >= HAND_MIN_PROB. See
+# slowfast/datasets/landmarks.py. Works with or without FACE_DIR.
+_C.GAZELLE.HAND_DIR = ""
+_C.GAZELLE.HAND_MIN_PROB = 0.5
+_C.GAZELLE.HAND_MIN_CONF = 0.0
+
+# Landmark input to GLC_VJEPA (needs GAZELLE.FACE_DIR and/or HAND_DIR): the mask becomes a one-hot map, one channel
+# per landmark id (5 face ids; 17 with HAND_DIR) and a zero-initialized Conv3d (1 x KERNEL x KERNEL) adds it to the decoder's final 96-channel
+# feature at 1/4 input resolution, just before the classifier; FACE_MASK_SIZE must be TRAIN_CROP_SIZE / 4.
+_C.FACE_INPUT = CfgNode()
+_C.FACE_INPUT.ENABLE = False
+_C.FACE_INPUT.KERNEL = 7
+
+# Session audio into GLC_VJEPA (2026-12-16; slowfast/datasets/audio.py, slowfast/models/audio_fusion.py): a frozen
+# USAD2-Base encoder on each clip's audio interval and a CSTS-style fusion block (after wsashawn's gaze_audio branch)
+# that adds a gated update to the bottleneck video tokens before the global-local block. GATE_INIT 0: the model
+# starts as the model without audio. Clips without valid audio skip fusion. Needs envs/audio-overlay (torchaudio).
+_C.AUDIO = CfgNode()
+_C.AUDIO.ENABLE = False
+_C.AUDIO.ROOT = ""  # <ROOT>/experiment_<e>/<subject>/<one>.wav
+_C.AUDIO.TS_DIR = ""  # per-row timestamps for GAZELLE.INDEX_DIR (runs/audio/audio_index.py)
+_C.AUDIO.DIR = "/work2/11913/maxwh/stampede3/weights/usad2-base-087094b"
+_C.AUDIO.OFFSET_SECONDS = 0.0
+# Per-session WAV offsets (session,offset,use); sessions absent or use=0 get no audio. "" = OFFSET_SECONDS only.
+_C.AUDIO.OFFSETS_CSV = ""
+_C.AUDIO.MAX_SECONDS = 4.0
+_C.AUDIO.MODALITY_DROPOUT = 0.0
+_C.AUDIO.GATE_INIT = 0.0
+
 
 # ---------------------------------------------------------------------------- #
 # Fixation/saccade head (GLC paper, Sec. 4.3): a linear layer on the encoder's

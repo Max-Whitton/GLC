@@ -121,6 +121,7 @@ def spatial_sampling(
     scale=None,
     motion_shift=False,
     gaze_loc=None,
+    record=None,
 ):
     """
     Perform spatial sampling on the given video frames. If spatial_idx is
@@ -160,7 +161,7 @@ def spatial_sampling(
             if gaze_loc is None:
                 frames, _ = transform.random_crop(frames, crop_size)
             else:
-                frames, gaze_loc = transform.random_crop_gaze(frames, crop_size, gaze_loc=gaze_loc)
+                frames, gaze_loc = transform.random_crop_gaze(frames, crop_size, gaze_loc=gaze_loc, record=record)
         else:  # have not been modified to gaze aug
             transform_func = (
                 transform.random_resized_crop_with_shift
@@ -178,7 +179,7 @@ def spatial_sampling(
             if gaze_loc is None:
                 frames, _ = transform.horizontal_flip(0.5, frames)
             else:
-                frames, gaze_loc = transform.horizontal_flip_gaze(0.5, frames, gaze_loc=gaze_loc)
+                frames, gaze_loc = transform.horizontal_flip_gaze(0.5, frames, gaze_loc=gaze_loc, record=record)
     else:
         # The testing is deterministic and no jitter should be performed.
         # min_scale, max_scale, and crop_size are expect to be the same.
@@ -187,7 +188,7 @@ def spatial_sampling(
         if gaze_loc is None:
             frames, _ = transform.uniform_crop(frames, crop_size, spatial_idx)
         else:
-            frames, gaze_loc = transform.uniform_crop_gaze(frames, crop_size, spatial_idx, gaze_loc=gaze_loc)
+            frames, gaze_loc = transform.uniform_crop_gaze(frames, crop_size, spatial_idx, gaze_loc=gaze_loc, record=record)
 
     if gaze_loc is None:
         return frames

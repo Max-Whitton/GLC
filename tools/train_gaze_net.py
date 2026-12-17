@@ -32,6 +32,16 @@ def amp_dtype(cfg):
     return {"float16": torch.float16, "bfloat16": torch.bfloat16}[cfg.TRAIN.MIXED_PRECISION_DTYPE]
 
 
+def extra_inputs(cfg, meta):
+    """Optional model inputs from the loader's meta: landmark mask (FACE_INPUT) and session audio (AUDIO)."""
+    kw = {}
+    if cfg.FACE_INPUT.ENABLE:
+        kw["face_mask"] = meta["face_mask"].cuda(non_blocking=True)
+    if cfg.AUDIO.ENABLE:
+        kw["audio"] = {k: v.cuda(non_blocking=True) for k, v in meta["audio"].items()}
+    return kw
+
+
 def train_epoch(
     train_loader,
     model,
@@ -94,7 +104,7 @@ def train_epoch(
             if cfg.DETECTION.ENABLE:
                 preds = model(inputs, meta["boxes"])
             else:
-                preds = model(inputs)
+                preds = model(inputs, **extra_inputs(cfg, meta))
             if cfg.FIX_HEAD.ENABLE:
                 preds, fix_logits = preds
 
@@ -270,7 +280,7 @@ def eval_epoch(val_loader, model, val_meter, cur_epoch, cfg, writer=None):
 
         else:
             with torch.autocast("cuda", dtype=amp_dtype(cfg), enabled=cfg.TRAIN.MIXED_PRECISION and cfg.NUM_GPUS > 0):
-                preds = model(inputs)
+                preds = model(inputs, **extra_inputs(cfg, meta))
             if cfg.FIX_HEAD.ENABLE:
                 preds, fix_logits = preds
                 fix_logits = fix_logits.float()

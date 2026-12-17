@@ -21,7 +21,14 @@ Which frames get a prediction (--frames):
 Frames covered by several windows average their heatmaps.
 Parent speech (cfg SPEECH.ENABLE, GLC_vjepa21_speech code): each window gets the sentence embedding
 of the 5 s speech clip holding its center frame (start + NUM_FRAMES*SAMPLING_RATE // 2, as in
-training), zeros when there is none or it has no caption. Windows that run past a clip's ends
+training), zeros when there is none or it has no caption.
+Face landmarks (cfg FACE_INPUT.ENABLE, 2026-12-08): each sampled frame gets the RetinaFace landmark mask the Gazelle
+loader draws in validation (same ids, FACE_MIN_SCORE, FACE_MASK_SIZE; center crop, no flip), from the per-subject
+detections next to GAZELLE.FACE_DIR (gazelle/faces_retinaface/<experiment>/<subject>.npz, every frame of the tar).
+With AUDIO.ENABLE (2026-12-16) each window gets its 64-frame span's session audio (slowfast/datasets/audio.py,
+AudioTable: timestamps by tar + frame number).
+With GAZELLE.HAND_DIR (2026-12-14) the mask also holds the V-HPOT hand keypoints (ids 6-17, slowfast/datasets/landmarks.py),
+from gazelle/hands_vhpot/<experiment>/<subject>.npz next to HAND_DIR. Windows that run past a clip's ends
 (clips shorter than one window) repeat its edge frames, and those positions are discarded.
 
 GLC predicts each frame independently, so a path is a construction choice:
@@ -29,6 +36,10 @@ GLC predicts each frame independently, so a path is a construction choice:
   OUT/peak/    K=1: each frame's heatmap argmax (brightest cell's center)
   OUT/sample/  K=--num-samples: points drawn independently per frame from the
                heatmap (cell by probability, uniform within the cell)
+--shawn-fix (2026-12-16): also run the fixation head of wsashawn's shawn/dev branch (Linear(96, 1) on the
+spatial mean of the decoder feature that enters the classifier, one logit per output frame) from the checkpoint's
+fixation_head.* weights; OUT/fixprob/ holds its sigmoid per clip frame (T,), averaged over windows like the
+heatmaps, NaN where no window predicted (use --frames tiled for every frame).
 Both are (K, T, 2) per clip in GazeFlow's reference pixels (frame diagonal 800),
 saved in parts of 100 clips, so evaluate_dynamics.py reads them like GazeFlow's.
 
@@ -142,14 +153,97 @@ class Speech:
         return torch.zeros(self.dim)
 
 
+class Faces:
+    """Landmark masks per clip frame (RetinaFace faces and/or V-HPOT hands), drawn like the Gazelle loader
+    (slowfast/datasets/landmarks.py) for the val/test center crop."""
+
+    def __init__(self, cfg):
+        g = cfg.GAZELLE
+        self.root = Path(g.FACE_DIR).parent if g.FACE_DIR else None  # FACE_DIR = <root>/index_<name>; dets in <root>/<expt>/
+        self.hand_root = Path(g.HAND_DIR).parent if g.HAND_DIR else None
+        self.size, self.min_score = g.FACE_MASK_SIZE or cfg.DATA.HEATMAP_SIZE, g.FACE_MIN_SCORE
+        self.min_prob, self.min_conf = g.HAND_MIN_PROB, g.HAND_MIN_CONF
+        self.crop_size, self.tar, self.det, self.hands = cfg.DATA.TEST_CROP_SIZE, None, None, None
+
+    def _load(self, tar):
+        rel = tar[len("frames/"):] if tar.startswith("frames/") else tar
+        self.tar = tar
+        if self.root is not None:
+            f = self.root / rel.replace(".tar", ".npz")
+            if not f.exists():
+                raise SystemExit(f"no face detections for {tar}: {f}")
+            z = np.load(f)
+            self.det = (z["frame_num"], np.concatenate([[0], np.cumsum(z["count"])]), z["det"])
+        if self.hand_root is not None:
+            f = self.hand_root / rel.replace(".tar", ".npz")
+            if not f.exists():
+                raise SystemExit(f"no V-HPOT output for {tar}: {f}")
+            z = np.load(f)
+            self.hands = (z["frame_num"], z["hand"].astype(np.float32), z["kpts"].astype(np.float32).reshape(-1, 2, 21, 2),
+                          z["conf"].astype(np.float32).reshape(-1, 2, 21))
+
+    def masks(self, tar, frame_nums, h, w):
+        """(T, S, S) uint8 for annotation frame numbers frame_nums of tar (original frame size h x w)."""
+        from slowfast.datasets.landmarks import HAND_IDS
+        if tar != self.tar:
+            self._load(tar)
+        x0, y0, cw, ch = crop_geometry(h, w, self.crop_size)
+        out = np.zeros((len(frame_nums), self.size, self.size), np.uint8)
+
+        def put(t, x, y, ids):  # original-image pixels
+            u, v = (x - x0) / cw, (y - y0) / ch
+            ok = (u >= 0) & (u < 1) & (v >= 0) & (v < 1)
+            out[t, (v[ok] * self.size).astype(int), (u[ok] * self.size).astype(int)] = ids[ok]
+
+        if self.hands is not None:  # hands first: a face point wins a shared pixel, as in the loader
+            hfn, prob, kpts, conf = self.hands
+            k = np.searchsorted(hfn, frame_nums)
+            for t, (f, kk) in enumerate(zip(frame_nums, k)):
+                if kk >= len(hfn) or hfn[kk] != f:
+                    raise SystemExit(f"{tar}: frame {f} not in the V-HPOT output")
+                for side in np.argsort(prob[kk], kind="stable"):
+                    if prob[kk, side] >= self.min_prob:
+                        on = conf[kk, side] >= self.min_conf
+                        p = kpts[kk, side][on]
+                        put(t, p[:, 0] * w, p[:, 1] * h, HAND_IDS[side][on])
+        if self.det is None:
+            return out
+        fn, st, det = self.det
+        k = np.searchsorted(fn, frame_nums)
+        for t, (f, kk) in enumerate(zip(frame_nums, k)):
+            if kk >= len(fn) or fn[kk] != f:
+                raise SystemExit(f"{tar}: frame {f} not in the face detections")
+            d = det[st[kk]:st[kk + 1]]
+            d = d[d[:, 4] >= self.min_score]
+            for row in d[np.argsort(d[:, 4], kind="stable")]:  # highest score drawn last
+                u = (row[5:15:2] - x0) / cw
+                v = (row[6:15:2] - y0) / ch
+                ok = (u >= 0) & (u < 1) & (v >= 0) & (v < 1)
+                out[t, (v[ok] * self.size).astype(int), (u[ok] * self.size).astype(int)] = np.arange(1, 6)[ok]
+        return out
+
+
+def clip_frame_nums(frames, paths):
+    """Frame number of the image clip_frames uses at each clip position (same fill for skipped / missing frames)."""
+    import re
+    nums = [int(re.search(r"img_(\d+)\.jpg$", p).group(1)) if p is not None and p in frames.members else None
+            for p in paths]
+    last = next(n for n in nums if n is not None)
+    for t, n in enumerate(nums):
+        nums[t] = last = n if n is not None else last
+    return np.array(nums)
+
+
 @torch.no_grad()
-def predict_heatmaps(cfg, model, images, batch_size, frames="sampled", speech=None):
-    """speech: callable clip frame index -> (SPEECH.DIM,) embedding, for models with SPEECH.ENABLE."""
+def predict_heatmaps(cfg, model, images, batch_size, frames="sampled", speech=None, face_masks=None, audio=None):
+    """speech: callable clip frame index -> (SPEECH.DIM,) embedding, for models with SPEECH.ENABLE.
+    face_masks: (T, S, S) uint8 landmark mask per clip frame, for models with FACE_INPUT.ENABLE."""
     """GLC heatmaps (T, H, W), probabilities summing to 1 per frame; NaN for frames no window predicted."""
     T, n, s = len(images), cfg.DATA.NUM_FRAMES, cfg.DATA.SAMPLING_RATE
     size = cfg.DATA.TEST_CROP_SIZE
     starts = window_starts_sampled(T, n, s) if frames == "sampled" else window_starts(T, n, s)
     acc, cnt = None, np.zeros(T)
+    fix_acc = np.zeros(T)
     for b0 in range(0, len(starts), batch_size):
         clips = []
         for st in starts[b0:b0 + batch_size]:
@@ -164,10 +258,22 @@ def predict_heatmaps(cfg, model, images, batch_size, frames="sampled", speech=No
         inputs = [p.cuda(non_blocking=True) for p in utils.pack_pathway_output(cfg, torch.stack(clips))]
         if speech is not None:  # second input: the speech embedding at each window's center frame
             inputs.append(torch.stack([speech(min(st + n * s // 2, T - 1)) for st in starts[b0:b0 + batch_size]]).cuda())
+        kw = {}
+        if face_masks is not None:
+            fm = np.stack([face_masks[np.clip(st + s * np.arange(n), 0, T - 1)] for st in starts[b0:b0 + batch_size]])
+            kw["face_mask"] = torch.from_numpy(fm).cuda()
+        if audio is not None:  # callable (span clip positions, sampled clip positions) -> dict (AUDIO.ENABLE)
+            parts = [audio(np.clip(np.arange(st, st + n * s), 0, T - 1), np.clip(st + s * np.arange(n), 0, T - 1))
+                     for st in starts[b0:b0 + batch_size]]
+            kw["audio"] = {k: torch.stack([a[k] for a in parts]).cuda() for k in parts[0]}
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=cfg.TRAIN.MIXED_PRECISION):
-            preds = model(inputs)
+            preds = model(inputs, **kw)
         if cfg.FIX_HEAD.ENABLE:
             preds = preds[0]
+        fp = None
+        if getattr(model, "_shawn_feat", None) is not None:  # Shawn's head on the classifier's input (B, 96, n, h, w)
+            feat = model._shawn_feat.pop()
+            fp = torch.sigmoid(model.fixation_head(feat.float().mean(dim=(-2, -1)).transpose(1, 2)).squeeze(-1)).cpu().numpy()
         hm = frame_softmax(preds.float(), temperature=2)[:, 0].cpu().numpy()  # B,n,H,W
         if acc is None:
             acc = np.zeros((T,) + hm.shape[-2:])
@@ -178,8 +284,12 @@ def predict_heatmaps(cfg, model, images, batch_size, frames="sampled", speech=No
             if frames == "sampled" and j > 0:  # shifted last window: only frames after the previous window's end
                 ok &= pos > starts[j - 1] + s * (n - 1)
             acc[pos[ok]] += hm[b][ok]
+            if fp is not None:
+                fix_acc[pos[ok]] += fp[b][ok]
             cnt[pos[ok]] += 1
     with np.errstate(invalid="ignore"):
+        if getattr(model, "_shawn_feat", None) is not None:
+            return acc / cnt[:, None, None], (fix_acc / cnt).astype(np.float32)
         return acc / cnt[:, None, None]
 
 
@@ -238,6 +348,8 @@ def main():
     p.add_argument("--shard", default="0/1", help="i/n: this process handles every n-th subject tar")
     p.add_argument("--allow-mismatch", action="store_true", help="smoke tests only: allow checkpoint keys "
                    "that do not match the model (missing weights keep their initialization)")
+    p.add_argument("--shawn-fix", action="store_true", help="also run wsashawn's fixation_head (checkpoint "
+                   "fixation_head.*) and save per-frame fixation probabilities to OUT/fixprob/")
     p.add_argument("opts", nargs=argparse.REMAINDER)
     args = p.parse_args()
 
@@ -247,7 +359,8 @@ def main():
     cfg.NUM_GPUS = 1
     shard, n_shards = (int(v) for v in args.shard.split("/"))
     rng = np.random.default_rng(args.seed + shard)
-    out = {k: Path(args.out) / k for k in ("com", "peak", "sample")}
+    kinds = ("com", "peak", "sample") + (("fixprob",) if args.shawn_fix else ())
+    out = {k: Path(args.out) / k for k in kinds}
     for d in out.values():
         d.mkdir(parents=True, exist_ok=True)
 
@@ -269,7 +382,20 @@ def main():
     speech_lookup = Speech(cfg.SPEECH.DIR, cfg.SPEECH.DIM) if use_speech else None
     if use_speech:
         print(f"[speech] {cfg.SPEECH.DIR}: {len(speech_lookup.emb)} speech clips", flush=True)
+    faces = Faces(cfg) if "FACE_INPUT" in cfg and cfg.FACE_INPUT.ENABLE else None
+    if faces is not None:
+        print(f"[landmarks] faces {faces.root} (score >= {faces.min_score}), hands {faces.hand_root} (presence >= "
+              f"{faces.min_prob}, conf >= {faces.min_conf}), mask {faces.size}x{faces.size}", flush=True)
+    audio_tab = None
+    if "AUDIO" in cfg and cfg.AUDIO.ENABLE:
+        from slowfast.datasets.audio import AudioTable
+        audio_tab = AudioTable(cfg)
+        print(f"[audio] {cfg.AUDIO.ROOT} (offset {cfg.AUDIO.OFFSET_SECONDS} s)", flush=True)
     model = build_model(cfg)
+    if args.shawn_fix:
+        model.fixation_head = torch.nn.Linear(96, 1).to(next(model.parameters()).device)  # loaded below with the rest of the checkpoint
+        model._shawn_feat = []
+        model.classifier.register_forward_pre_hook(lambda m, inp: model._shawn_feat.append(inp[0].detach()))
     cu.load_checkpoint(args.ckpt, model, data_parallel=False)
     # load_checkpoint is non-strict: refuse a checkpoint that does not match the model key for key (e.g. a
     # speech checkpoint on code without SPEECH, which would silently drop speech_proj)
@@ -286,7 +412,7 @@ def main():
     min_side = max(cfg.DATA.TRAIN_JITTER_SCALES[1], cfg.DATA.TEST_CROP_SIZE)
 
     part_idx = len(list(out["sample"].glob(f"part_{tag}_*.npz")))
-    gen = {"com": {}, "peak": {}, "sample": {}}
+    gen = {k: {} for k in kinds}
     log, frames, open_tar = [], None, None
 
     def flush(i):
@@ -298,7 +424,7 @@ def main():
             part_idx += 1
         with open(Path(args.out) / f"log_{tag}.tsv", "a") as f:
             f.write("".join(line + "\n" for line in log))
-        gen, log = {"com": {}, "peak": {}, "sample": {}}, []
+        gen, log = {k: {} for k in kinds}, []
 
     i = -1
     for i, clip in enumerate(todo):
@@ -320,7 +446,14 @@ def main():
         sp = None
         if speech_lookup is not None:
             sp = lambda t, c=clip: speech_lookup(c["tar"], c["frame_first"] + t)
-        hm = predict_heatmaps(cfg, model, images, args.batch_size, args.frames, sp)
+        fmask = faces.masks(clip["tar"], clip_frame_nums(frames, clip["frame_paths"]), h, w) if faces is not None else None
+        au = None
+        if audio_tab is not None:  # windows running past the clip's ends repeat edge frames -> invalid -> no fusion
+            fnums = clip_frame_nums(frames, clip["frame_paths"])
+            au = lambda span, idx, c=clip, f=fnums: audio_tab.clip(c["tar"], f[span], f[idx])
+        hm = predict_heatmaps(cfg, model, images, args.batch_size, args.frames, sp, fmask, au)
+        if args.shawn_fix:
+            hm, gen["fixprob"][clip["id"]] = hm
         x0, y0, cw, ch = crop_geometry(h, w, cfg.DATA.TEST_CROP_SIZE)
         scale = ref_scale(w, h)
         for k, path in zip(("com", "peak", "sample"), heatmap_paths(hm, rng, args.num_samples)):

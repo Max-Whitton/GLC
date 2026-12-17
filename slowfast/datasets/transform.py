@@ -171,7 +171,7 @@ def _gaze_crop_offset(gaze, length, size):
     return int(low) if low == high else int(np.random.uniform(low, high))
 
 
-def random_crop_gaze(images, size, gaze_loc=None):
+def random_crop_gaze(images, size, gaze_loc=None, record=None):
     """
     Perform random spatial crop on the given images and corresponding boxes.
     Args:
@@ -187,11 +187,15 @@ def random_crop_gaze(images, size, gaze_loc=None):
             `num boxes` x 4.
     """
     if images.shape[2] == size and images.shape[3] == size:
+        if record is not None:
+            record.update(hw=(size, size), offset=(0, 0), size=size)
         return images, gaze_loc
     height, width = images.shape[2], images.shape[3]
     gaze_x, gaze_y = gaze_loc[:, 0] * width, gaze_loc[:, 1] * height
     x_offset = _gaze_crop_offset(gaze_x, width, size)
     y_offset = _gaze_crop_offset(gaze_y, height, size)
+    if record is not None:  # for points that must follow the crop (e.g. face landmarks)
+        record.update(hw=(height, width), offset=(y_offset, x_offset), size=size)
     cropped = images[:, :, y_offset: y_offset + size, x_offset: x_offset + size]
 
     cropped_gaze = gaze_loc.copy()
@@ -235,7 +239,7 @@ def horizontal_flip(prob, images, boxes=None):
     return images, flipped_boxes
 
 
-def horizontal_flip_gaze(prob, images, gaze_loc=None):
+def horizontal_flip_gaze(prob, images, gaze_loc=None, record=None):
     """
     Perform horizontal flip on the given images and corresponding boxes.
     Args:
@@ -255,7 +259,10 @@ def horizontal_flip_gaze(prob, images, gaze_loc=None):
     else:
         flipped_gaze_loc = gaze_loc.copy()
 
-    if np.random.uniform() < prob:
+    flip = np.random.uniform() < prob
+    if record is not None:
+        record["flip"] = bool(flip)
+    if flip:
         images = images.flip((-1))
 
         if gaze_loc is not None:
@@ -327,7 +334,7 @@ def uniform_crop(images, size, spatial_idx, boxes=None, scale_size=None):
     return cropped, cropped_boxes
 
 
-def uniform_crop_gaze(images, size, spatial_idx, gaze_loc=None, scale_size=None):
+def uniform_crop_gaze(images, size, spatial_idx, gaze_loc=None, scale_size=None, record=None):
     """
     Perform uniform spatial sampling on the images and corresponding boxes.
     Args:
@@ -380,6 +387,8 @@ def uniform_crop_gaze(images, size, spatial_idx, gaze_loc=None, scale_size=None)
         elif spatial_idx == 2:
             x_offset = width - size
     cropped = images[:, :, y_offset: y_offset + size, x_offset: x_offset + size]
+    if record is not None:
+        record.update(hw=(height, width), offset=(y_offset, x_offset), size=size)
 
     if ndim == 3:
         cropped = cropped.squeeze(0)

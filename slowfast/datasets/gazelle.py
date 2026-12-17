@@ -19,6 +19,11 @@ gaze-aware random crop has a position to work with.
 With GAZELLE.KL_FIX_LABELS_DIR (training only), frames whose label there is not 1 (not a fixation, or unknown)
 also get type -1, so the KL loss (MASK_LOSS) covers fixation frames only; the fixation head is unaffected.
 
+With GAZELLE.FACE_DIR and/or HAND_DIR, meta["face_mask"] holds each frame's landmark mask: RetinaFace face
+landmarks and V-HPOT hand keypoints (slowfast/datasets/landmarks.py).
+
+With AUDIO.ENABLE, meta["audio"] holds the clip's session audio (slowfast/datasets/audio.py).
+
 With FIX_HEAD.ENABLE, label column 3 is the frame's fixation label from
 GAZELLE.FIX_LABELS_DIR/<split>.npy (1 fixation, 0 not, -1 unknown), for the
 fixation/saccade head. With FIX_HEAD.CLIP_LEVEL every frame of the clip carries the clip's label instead
@@ -35,6 +40,8 @@ import torch.utils.data
 
 import slowfast.utils.logging as logging
 
+from . import audio as audio_mod
+from . import landmarks
 from . import utils as utils
 from .build import DATASET_REGISTRY
 from .ego4d_gaze import Ego4dgaze
@@ -90,6 +97,8 @@ class Gazelle(torch.utils.data.Dataset):
             assert os.path.exists(fix_path), f"{fix_path} not found; run fixation/scripts/gazelle_fixation_labels.py"
             self._fix = np.load(fix_path)
             assert len(self._fix) == len(self._frame_num), f"{fix_path} does not match the index ({len(self._fix)} vs {len(self._frame_num)} frames)"
+        self._landmarks = landmarks.build(self.cfg, self.split_name, len(self._frame_num))  # faces / hands, or None
+        self._audio = audio_mod.build(self.cfg, self.split_name, d)  # session audio, or None
         if len(self._gaze) and not self._labelled.all():
             pos = np.flatnonzero(self._labelled)
             gap = np.flatnonzero(~self._labelled)
@@ -202,6 +211,7 @@ class Gazelle(torch.utils.data.Dataset):
 
         frames = utils.tensor_normalize(frames, self.cfg.DATA.MEAN, self.cfg.DATA.STD)
         frames = frames.permute(3, 0, 1, 2)  # T H W C -> C T H W
+        record = {} if self._landmarks is not None else None
         frames, label = utils.spatial_sampling(
             frames,
             gaze_loc=label,
@@ -211,6 +221,7 @@ class Gazelle(torch.utils.data.Dataset):
             crop_size=crop_size,
             random_horizontal_flip=self.cfg.DATA.RANDOM_FLIP,
             inverse_uniform_sampling=self.cfg.DATA.INV_UNIFORM_SAMPLE,
+            record=record,
         )
         frames = utils.pack_pathway_output(self.cfg, frames)
 
@@ -229,6 +240,10 @@ class Gazelle(torch.utils.data.Dataset):
         label_hm = torch.as_tensor(label_hm).float()
 
         meta = {"path": tar, "index": self._frame_num[idx].astype(np.int64)}
+        if self._landmarks is not None:
+            meta["face_mask"] = torch.as_tensor(self._landmarks.draw(idx, record))
+        if self._audio is not None:  # the whole span the clip covers, not only the sampled frames
+            meta["audio"] = self._audio.clip(tar_id, np.arange(start, start + self._clip_span), idx)
         return frames, label, label_hm, index, meta
 
     def __len__(self):

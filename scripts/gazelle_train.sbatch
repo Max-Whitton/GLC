@@ -19,6 +19,7 @@ ROOT=/work2/11913/maxwh/stampede3
 source $ROOT/envs/glc/bin/activate
 cd $ROOT/GLC_vjepa21
 export PYTHONPATH=$ROOT/GLC_vjepa21  # the glc env has GLC/ installed in develop mode; use this clone
+export PYTHONPATH=$PYTHONPATH:$ROOT/envs/audio-overlay  # torchaudio + torio only, for AUDIO.ENABLE (USAD fbank)
 
 NUM_GPUS=$(nvidia-smi -L | wc -l)
 nvidia-smi -L

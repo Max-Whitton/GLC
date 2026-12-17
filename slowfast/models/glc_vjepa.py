@@ -195,13 +195,30 @@ class GLC_VJEPA(nn.Module):
                 global_embed_num=self.global_embed_num, pool_first=False))
         self.classifier = nn.Conv3d(96, 1, kernel_size=1)
         self.fix_head = nn.Linear(768 * 2, 1) if cfg.FIX_HEAD.ENABLE else None
+        self.face_proj = None
+        if cfg.FACE_INPUT.ENABLE:  # landmark ids (one-hot; slowfast/datasets/landmarks.py) -> the 96-channel 1/4-res feature
+            from slowfast.datasets.landmarks import num_ids
+            assert (cfg.GAZELLE.FACE_DIR or cfg.GAZELLE.HAND_DIR) and cfg.GAZELLE.FACE_MASK_SIZE == cfg.DATA.TRAIN_CROP_SIZE // 4
+            k = cfg.FACE_INPUT.KERNEL
+            self.n_landmark_ids = num_ids(cfg)  # 5 faces only, 17 with hands
+            self.face_proj = nn.Conv3d(self.n_landmark_ids, 96, kernel_size=(1, k, k), padding=(0, k // 2, k // 2))
+
+        self.audio_encoder = self.fusion = None
+        if cfg.AUDIO.ENABLE:  # frozen USAD2 + fusion at the bottleneck (slowfast/models/audio_fusion.py)
+            from slowfast.models.audio_fusion import AudioFusion, load_usad
+            self.audio_encoder = load_usad(cfg.AUDIO.DIR).requires_grad_(False).eval()
+            self.fusion = AudioFusion(dim=dims[3], time_steps=cfg.DATA.NUM_FRAMES // 2,
+                                      dropout=cfg.AUDIO.MODALITY_DROPOUT, gate_init=cfg.AUDIO.GATE_INIT)
 
         for name, m in self.named_modules():  # the pooler initializes itself, as in Meta's code
-            if not name.startswith(("encoder", "pooler")):
+            if not name.startswith(("encoder", "pooler", "audio_encoder", "fusion")):
                 self._init_weights(m)
         for m in [*self.pyramid.modules(), self.global_embed, *self.global_proj]:
             if isinstance(m, (nn.Linear, nn.Conv3d, nn.ConvTranspose3d)):
                 average_init(m)
+        if self.face_proj is not None:  # starts as the model without faces
+            nn.init.zeros_(self.face_proj.weight)
+            nn.init.zeros_(self.face_proj.bias)
         if cfg.VJEPA.GLC_INIT:
             n = load_glc_shared(self, cfg.VJEPA.GLC_INIT)
             print(f"GLC_VJEPA: {n} tensors from {cfg.VJEPA.GLC_INIT}")
@@ -220,6 +237,8 @@ class GLC_VJEPA(nn.Module):
         super().train(mode)
         if self.freeze:
             self.encoder.eval()
+        if self.audio_encoder is not None:
+            self.audio_encoder.eval()
         return self
 
     @torch.jit.ignore
@@ -237,9 +256,10 @@ class GLC_VJEPA(nn.Module):
         r = num_frames // t  # the input's frame count (variable with GAZELLE.UTTERANCES)
         return logits.unsqueeze(-1).expand(-1, -1, r).reshape(logits.size(0), t * r)
 
-    def forward(self, x, return_glc=False):
+    def forward(self, x, return_glc=False, face_mask=None, audio=None):
         """Gaze heatmap logits (B, 1, T, S, S), S = DATA.HEATMAP_SIZE; with FIX_HEAD.ENABLE,
-        [heatmap, fixation logits (B, T)] (and glc last when return_glc)."""
+        [heatmap, fixation logits (B, T)] (and glc last when return_glc). face_mask: (B, T, H/4, W/4) landmark
+        ids (meta["face_mask"]), required with FACE_INPUT.ENABLE."""
         inpt = x[0]  # (B, 3, T, H, W)
         B, _, T, H, W = inpt.shape
         grid = [T // 2, H // 16, W // 16]
@@ -253,6 +273,13 @@ class GLC_VJEPA(nn.Module):
             tok = g if i == 3 else self.global_proj[i](g)
             stages.append([torch.cat([tok, f], 1), thw])
         x, thw = stages[3]  # bottleneck (B, 1 + T/2*H/32*W/32, 768)
+        if self.fusion is not None:  # audio: dict wave (B, L), length (B,), centers (B, T/2), valid (B,) (meta["audio"])
+            assert audio is not None
+            with torch.no_grad(), torch.autocast("cuda", enabled=False):
+                out = self.audio_encoder(wavs=audio["wave"].float(), wav_lengths=audio["length"].clamp_min(400))
+            local, self.last_audio_keep = self.fusion(x[:, 1:], out["hidden_states"], out["x_padding_mask"],
+                                                      audio["centers"].float(), audio["valid"].bool())
+            x = torch.cat([x[:, :1], local], dim=1)
 
         if not return_glc:
             x_fuse, thw = self.global_fuse(x, thw)
@@ -273,6 +300,10 @@ class GLC_VJEPA(nn.Module):
         en_feat = self.patch_embed(inpt)  # (B, T/2*H/4*W/4, 96)
         en_feat = en_feat.transpose(1, 2).reshape(B, 96, T // 2, H // 4, W // 4)
         feat = feat + F.interpolate(en_feat, size=thw, mode="trilinear")
+        if self.face_proj is not None:
+            assert face_mask is not None and face_mask.shape[1:] == tuple(thw), (None if face_mask is None else face_mask.shape, thw)
+            onehot = F.one_hot(face_mask.long(), self.n_landmark_ids + 1)[..., 1:]  # (B, T, h, w, ids); background all 0
+            feat = feat + self.face_proj(onehot.permute(0, 4, 1, 2, 3).to(feat.dtype))
         feat = self.classifier(feat)  # (B, 1, T, H/4, W/4)
 
         s = self.cfg.DATA.HEATMAP_SIZE
