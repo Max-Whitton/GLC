@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gaze_eval import data, dynamics, preds, tiou  # noqa: E402
+from gaze_eval import data, direct, dynamics, preds, tiou  # noqa: E402
 
 
 def test_fill_unknown():
@@ -51,6 +51,20 @@ def test_keep_every():
     assert np.allclose(preds.keep_every(sparse, 8), out)  # NaN between sampled frames gives the same
     assert preds.parse_spec("a=/x/y,every=8,offset=4") == ("a", "/x/y", 8, 4)
     assert preds.parse_spec("a=/x/y", every=8) == ("a", "/x/y", 8, 0)
+
+
+def test_direct():
+    p = np.array([0.9, 0.9, 0.1, 0.9, 0.1, 0.1, 0.1, 0.9])
+    assert direct.to_labels(p, 0.5, 0, 1).tolist() == [1, 1, 0, 1, 0, 0, 0, 1]
+    assert direct.to_labels(p, 0.5, 1, 1).tolist() == [1, 1, 1, 1, 0, 0, 0, 1]  # 1-frame gap merged
+    assert direct.to_labels(p, 0.5, 1, 2).tolist() == [1, 1, 1, 1, 0, 0, 0, 0]  # merged first, then short ones dropped
+    assert direct.to_labels(np.zeros(4), 0.5, 2, 2).tolist() == [0, 0, 0, 0]
+    assert np.allclose(direct.keep_every(np.array([0, 9, 4, 9, 9.0]), 2), [0, 2, 4, 6.5, 9])
+    fix = np.array([1, 1, 0, 0, 1, 1])
+    ps, gts, info = direct.build_stretches([{"id": "c", "fix": fix}], {"c": np.array([1, 1, np.nan, 0, 1, 1.0])})
+    assert [len(x) for x in ps] == [2, 3] and info["frames"] == 5  # cut at the missing frame
+    r = direct.score([direct.to_labels(x, 0.5, 0, 1) for x in ps], gts)
+    assert np.isclose(r["auc"], 1) and r["n_gt"] == r["n_pred"] == 2
 
 
 if __name__ == "__main__":

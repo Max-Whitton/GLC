@@ -14,14 +14,14 @@ import os
 from pathlib import Path
 
 R = Path(os.environ.get("R3", Path(__file__).resolve().parent)) / "scores"
-MODELS = ["vjepaL", "unfrozen", "speech", "v64", "klfix", "ftenc"]
+MODELS = ["vjepaL", "unfrozen", "speech", "v64", "klfix", "ftenc", "ws64", "face", "ws8"]
 PATHS = ["com", "peak", "sample"]
 SETS = {"A": "frames 0, 8, 16, ... only", "B": "every frame, 8x8 interpolated", "C": "every frame, all predicted"}
 
 
 def fix_dir(split, model, set_, path):
-    src = {"A": "sampled" if model != "v64" else "sampled_every8", "B": "sampled",
-           "C": "tiled" if model != "v64" else "sampled"}[set_]
+    src = {"A": "sampled" if model not in ("v64", "ws64") else "sampled_every8", "B": "sampled",
+           "C": "tiled" if model not in ("v64", "ws64") else "sampled"}[set_]
     return R / split / f"fix_{model}_{src}_{path}" / "result.json"
 
 

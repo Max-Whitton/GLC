@@ -7,16 +7,16 @@
 #   bash score3_submit.sh --status               # print what is ready / done, submit nothing
 R=/work2/11913/maxwh/stampede3/runs/glc_paths_3sets
 P=${P:-spr}; T=${T:-12:00:00}; A=${A:-CDA26011}
-MODELS="vjepaL unfrozen speech v64 klfix ftenc"
+MODELS="vjepaL unfrozen speech v64 klfix ftenc ws64 face ws8"
 mkdir -p $R/logs $R/scores/claims
 # Cross-cluster claims (squeue cannot see the other cluster): scores/claims/<split>-<set> = "<cluster> <jobid> <epoch>".
 # A (split, set) claimed by the OTHER cluster within the last 24 h is skipped; delete the file to release it.
 CL=$(hostname | grep -q ls6 && echo ls6 || echo stampede3)
 claimed_elsewhere() { local f=$R/scores/claims/$1-$2 c j t; [ -e $f ] || return 1; read -r c j t < $f
   [ "$c" != $CL ] && [ $(( $(date +%s) - ${t:-0} )) -lt 86400 ] && echo "$c $j"; }
-src() { if [ $2 = C ] && [ $1 != v64 ]; then echo tiled; else echo sampled; fi; }
-fixes() { case $1 in A) echo "v64:sampled_every8";; B) echo "vjepaL:sampled unfrozen:sampled speech:sampled v64:sampled klfix:sampled ftenc:sampled";;
-          C) echo "vjepaL:tiled unfrozen:tiled speech:tiled klfix:tiled ftenc:tiled";; esac; }
+src() { if [ $2 = C ] && [ $1 != v64 ] && [ $1 != ws64 ]; then echo tiled; else echo sampled; fi; }
+fixes() { case $1 in A) echo "v64:sampled_every8 ws64:sampled_every8";; B) echo "vjepaL:sampled unfrozen:sampled speech:sampled v64:sampled klfix:sampled ftenc:sampled ws64:sampled face:sampled ws8:sampled";;
+          C) echo "vjepaL:tiled unfrozen:tiled speech:tiled klfix:tiled ftenc:tiled face:tiled ws8:tiled";; esac; }
 
 once() {
   local left=0

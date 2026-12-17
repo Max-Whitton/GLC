@@ -3,6 +3,8 @@
   flow       compute and cache the optic flow of every clip of a split (needed once per split, CPU)
   gt         summarize the ground-truth fixations of a split (counts, durations, by fixation_source)
   fixations  detect fixations on one method's paths, sweep the detector settings, score tIoU F1 and AUC
+  direct     tIoU F1 and AUC of fixations a model predicts directly (per-frame probability), sweeping threshold,
+             merge distance and minimum length on one split
   dynamics   ADE / DTW / step length / JSD of one or more methods (score all methods in one call: JSD bins
              span every method given)
   spatial    GazeFlow's spatial metrics (AUC-Judd, adaptive F1 / P / R, AAE) on fixation=1 frames (8 per clip)
@@ -119,6 +121,24 @@ def cmd_fixations(args):
                   f"best-of-K F1 {x['f1_best_at_tune_threshold']:.3f} AUC {x['auc_best']:.3f}  setting {x['setting']}")
 
 
+def cmd_direct(args):
+    from . import direct, preds
+
+    name, root, every, offset = preds.parse_spec(args.pred, args.every, args.offset)
+
+    def load(split):
+        return _clips(argparse.Namespace(**{**vars(args), "split": split}))
+
+    r = direct.evaluate(root, load, args.splits, args.tune_split, args.out, every, offset, args.cover,
+                        _workers(args.workers), {"method": name, "pred": args.pred, "every": every, "offset": offset,
+                                                 "cover": args.cover})
+    print(f"{name}: setting {r['setting']} (best AUC on {args.tune_split})")
+    for s, x in r["splits"].items():
+        print(f"{s:10s} AUC {x['auc']:.3f}  F1@0.25 {x['f1_0.25']:.3f} (P {x['precision_0.25']:.3f} R {x['recall_0.25']:.3f})  "
+              f"fixations {x['n_pred']} predicted / {x['n_gt']} true  clips {x['clips']}  stretches {x['stretches']}  "
+              f"always-fixation AUC {x['always']['auc']:.3f}")
+
+
 def cmd_dynamics(args):
     from . import dynamics, preds
 
@@ -181,7 +201,7 @@ def cmd_report(args):
     for spec in args.fixations or []:
         n, p = spec.split("=", 1)
         fix[n] = json.load(open(Path(p) / "result.json" if Path(p).is_dir() else p))
-    names = [n for n in dyn if n not in ("human", "jsd_bins", "split")] + [n for n in fix if n not in dyn]
+    names = [n for n in dyn if n not in ("human", "jsd_bins", "split", "subsample")] + [n for n in fix if n not in dyn]
     rows = []
     for n in names:
         d, f = dyn.get(n, {}), fix.get(n, {})
@@ -241,6 +261,17 @@ def main(argv=None):
     s.add_argument("--no-sweep", action="store_true", help="score the Neon default setting only")
     s.add_argument("--workers", type=int)
     s.set_defaults(fn=cmd_fixations)
+
+    s = sub.add_parser("direct", help="score directly predicted fixations (per-frame probabilities), no detector")
+    s.add_argument("--pred", required=True, help="name=ROOT[,every=N[,offset=M]]; ROOT/<split>/ holds fixprob/*.npz or frames.csv.gz")
+    s.add_argument("--splits", nargs="+", default=["val_chunk", "val_kid", "val_exp"])
+    s.add_argument("--tune-split", default="val_chunk", help="pick threshold, merge distance and minimum length here")
+    s.add_argument("--cover", help="another prediction ROOT: score only the frames it predicts too")
+    s.add_argument("--every", type=int, help="keep every Nth frame's probability and interpolate the rest")
+    s.add_argument("--offset", type=int, default=0, help="first kept frame for --every")
+    s.add_argument("--out", required=True, help="output folder (result.json, grid.csv)")
+    s.add_argument("--workers", type=int)
+    s.set_defaults(fn=cmd_direct)
 
     s = sub.add_parser("dynamics", help="ADE / DTW / steps / JSD for one or more methods")
     s.add_argument("--split", default="val_kid")

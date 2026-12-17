@@ -1,4 +1,6 @@
 #!/bin/bash
+# 2026-12-06: ws64 = wsashawn run 3632878 epoch 13 (a v64 replica; paths from ws64_paths.sbatch), handled like v64.
+# 2026-12-15: ws8 = wsashawn run 3664758 epoch 15 (frozen ViT-L 8x8 like vjepaL, his fixation head dropped), handled like face.
 # Three-set gaze-path eval (user request 2026-11-18) of the frozen ViT-L 8x8 (vjepaL), unfrozen 8x8 (unfrozen),
 # 8x8 + parent speech (speech) and 64x1 (v64) V-JEPA GLC models, one split and one set per job, on a CPU node:
 #   A  every model reduced to frames 0, 8, 16, ...; spatial and dynamics scored on those frames only
@@ -34,8 +36,8 @@ GE="$PY -m gaze_eval ${MAX_CLIPS:+--max-clips $MAX_CLIPS}"   # MAX_CLIPS: smoke 
 O=$R/scores/$SPLIT; mkdir -p $O/$SET
 cd $ROOT/gaze_eval
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONWARNINGS=ignore
-MODELS="vjepaL unfrozen speech v64 klfix ftenc"
-src() { if [ $SET = C ] && [ $1 != v64 ]; then echo tiled; else echo sampled; fi; }   # paths folder per model
+MODELS="vjepaL unfrozen speech v64 klfix ftenc ws64 face ws8"
+src() { if [ $SET = C ] && [ $1 != v64 ] && [ $1 != ws64 ]; then echo tiled; else echo sampled; fi; }   # paths folder per model
 ready() { [ -e $R/${1}_$(src $1)/$SPLIT/DONE ]; }
 echo "score3 SPLIT=$SPLIT SET=$SET on $(hostname) $(date)"
 fail=0
@@ -75,9 +77,9 @@ fi
 
 # tIoU fixation sweeps (com, peak) that this set needs and no other set already computes
 case $SET in
-  A) FIX="v64:sampled_every8" ;;
-  B) FIX="vjepaL:sampled unfrozen:sampled speech:sampled v64:sampled klfix:sampled ftenc:sampled" ;;
-  C) FIX="vjepaL:tiled unfrozen:tiled speech:tiled klfix:tiled ftenc:tiled" ;;
+  A) FIX="v64:sampled_every8 ws64:sampled_every8" ;;
+  B) FIX="vjepaL:sampled unfrozen:sampled speech:sampled v64:sampled klfix:sampled ftenc:sampled ws64:sampled face:sampled ws8:sampled" ;;
+  C) FIX="vjepaL:tiled unfrozen:tiled speech:tiled klfix:tiled ftenc:tiled face:tiled ws8:tiled" ;;
 esac
 $GE flow --split $SPLIT > /dev/null   # no-op once cached
 for mf in $FIX; do

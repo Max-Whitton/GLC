@@ -15,7 +15,7 @@
 #   MODEL=ft64     sbatch ...   (GLC 64-frame fine-tuned; 64x1 predicts every frame either way)
 #   smoke test:    MODEL=vjepa MAX_CLIPS=2 OUT_SUFFIX=_smoke sbatch -A ... -t 00:20:00 glc_paths_ls6.sbatch
 # Three-set eval of 2026-11-18 (HANDOFF_LS6.md section 6; paths only, scored by runs/glc_paths_3sets/score3.sbatch):
-#   MODEL=vjepaL|unfrozen|speech|v64|klfix|ftenc FRAMES=sampled|tiled STEPS=paths -> runs/glc_paths_3sets/<MODEL>_<FRAMES>/<SPLIT>
+#   MODEL=vjepaL|unfrozen|speech|v64|klfix|ftenc|face FRAMES=sampled|tiled STEPS=paths -> runs/glc_paths_3sets/<MODEL>_<FRAMES>/<SPLIT>
 #   (v64 predicts every frame, so it has only FRAMES=sampled; it waits for its checkpoint on /work2: exit 99)
 # Resumable: resubmit with the same MODEL/SPLIT to continue step 1 (finished parts are skipped).
 # STEPS=paths runs only step 1 (GPU); STEPS=eval only steps 2-3, which need no GPU, e.g. on a CPU node:
@@ -70,11 +70,18 @@ case "${MODEL:?set MODEL=vjepa or fixhead2}" in
   ftenc)    # frozen ViT-L 8x8 with the user's LoRA fine-tuned V-JEPA encoder (Stampede3 job 3785211, Dec 2)
     CODE=$ROOT/GLC_vjepa21; CFG=configs/Gazelle/VJEPA21_L_8x8_FIX_FTENC.yaml
     CKPT=$ROOT/runs/glc_vjepa21_8x8_fix_ftenc/checkpoints/checkpoint_epoch_00015.pyth ;;
+  face)     # frozen ViT-L 8x8 + RetinaFace landmark masks into the decoder (Stampede3 job 3806625, Dec 8)
+    CODE=$ROOT/GLC_vjepa21; CFG=configs/Gazelle/VJEPA21_L_8x8_FIX_FACE.yaml
+    CKPT=$ROOT/runs/glc_vjepa21_8x8_fix_face/checkpoints/checkpoint_epoch_00015.pyth ;;
+  ws8)      # wsashawn run 3664758 epoch 15 (2026-12-15): frozen ViT-L 8x8 like vjepaL, his own fixation head
+            # (fixation_head 1x96 vs our fix_head 1x1536, the only key difference), so FIX_HEAD off and those 2 keys allowed
+    CODE=$ROOT/GLC_vjepa21; CFG=configs/Gazelle/VJEPA21_L_8x8_FIX.yaml; OPTS="FIX_HEAD.ENABLE False"; PATHS_ARGS="--allow-mismatch"
+    CKPT=$ROOT/runs/wsashawn_3664758/checkpoints/checkpoint_epoch_00015.pyth ;;
   *) echo "unknown MODEL $MODEL"; exit 1 ;;
 esac
 FRAMES=${FRAMES:-sampled}
 case $MODEL in
-  vjepaL|unfrozen|speech|v64|klfix|ftenc)
+  vjepaL|unfrozen|speech|v64|klfix|ftenc|face|ws8)
     [ $MODEL = v64 ] && [ "$FRAMES" != sampled ] && { echo "v64 predicts every frame: use FRAMES=sampled"; exit 1; }
     [ -e "$CKPT" ] || { echo "not ready: $CKPT"; exit 99; }
     [[ $STEPS == *eval* ]] && { echo "MODEL=$MODEL is scored by runs/glc_paths_3sets/score3.sbatch: use STEPS=paths"; exit 1; }

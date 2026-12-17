@@ -7,6 +7,7 @@ One package for everything downstream of a model's predicted gaze paths:
 | optic flow | `flow` | scene-camera optic flow per clip, cached (needed by the fixation detector; once per split) |
 | ground truth | `gt` | summary of the ground-truth fixations of a split |
 | fixations | `fixations` | Neon I-VAT fixation detection on predicted gaze, detector-setting sweep, tIoU F1 and AUC |
+| direct fixations | `direct` | tIoU F1 and AUC of fixations a model predicts itself (per-frame probability), with a sweep over threshold, merge distance and minimum length; no detector or optic flow |
 | dynamics | `dynamics` | ADE, DTW, step-length ratios and JSD against the human gaze |
 | spatial | `spatial` | GazeFlow's spatial metrics (AUC-Judd, adaptive F1 / P / R, AAE) on fixation=1 frames: GazeFlow's 8 frames per clip (default) or `--frames all`; `--subsample N` keeps frames 0, N, 2N, ... only (see `gaze_eval/spatial.py`) |
 | table | `report` | one CSV/Markdown table from the dynamics and fixation results |
@@ -110,6 +111,20 @@ val_kid, val_chunk and val_exp), plus `fixation` and `fixation_source`.
   (with `--tune-pred`) tunes on another split instead; `result.json` records which was done.
 - `--no-sweep` scores the default only.
 
+**Directly predicted fixations** (`direct.py`), for models with a per-frame fixation head.
+- **Events:** probability >= `thr`, then fixations at most `max_gap` frames apart are merged, then fixations shorter
+  than `min_len` frames are dropped.
+- **Sweep:** thr {0.20..0.95} x max_gap {0, 1, 2, 4, 8, 12} x min_len {1, 2, 3, 4, 6, 8, 12}, 672 settings. The highest
+  AUC on `--tune-split` (default val_chunk) is applied unchanged to every split.
+- **Frames:** each contiguous stretch of predicted frames is scored as its own clip. `--cover ROOT` keeps only frames
+  another model predicted too, for comparing two models on the same frames. `,every=8` uses only an 8x8 model's
+  sampled frames, interpolated.
+- **Reference:** `always` scores calling every frame a fixation.
+
+```
+$PY -m gaze_eval direct --pred ws8=/path/ws8,every=8 --cover /path/ws64 --out results/ws8_direct
+```
+
 **tIoU F1 and AUC** (`tiou.py`).
 - Temporal IoU is computed between one ground-truth and one predicted fixation.
 - Matching is one-to-one, taking the most pairs with IoU above the threshold.
@@ -135,6 +150,8 @@ val_kid, val_chunk and val_exp), plus `fixation` and `fixation_source`.
   - `curve.csv`: P/R/F1 per IoU threshold for both settings;
   - `grid.csv`: every searched setting;
   - `labels_{tuned,default}.npz`: per-frame predicted fixation labels of sample 0, per clip.
+- **`direct --out DIR`:** `result.json` (chosen setting, scores and `always` reference per split) and `grid.csv` (every
+  setting on the tuning split).
 - **`dynamics --out FILE`:** per-method metrics plus the JSD bin range.
 - **`report`:** `table.csv` and `table.md`.
 
@@ -145,6 +162,7 @@ val_kid, val_chunk and val_exp), plus `fixation` and `fixation_source`.
 - `gaze_eval/detect.py`: detector wrapper
 - `gaze_eval/tiou.py`: matching and scores
 - `gaze_eval/fixations.py`: sweep
+- `gaze_eval/direct.py`: directly predicted fixations
 - `gaze_eval/dynamics.py`: dynamics metrics
 - `gaze_eval/preds.py`: prediction loading
 - `gaze_eval/cli.py`: commands

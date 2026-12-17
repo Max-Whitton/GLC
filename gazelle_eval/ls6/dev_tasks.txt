@@ -56,3 +56,17 @@ train-speech-ortho-ref   train speech_ortho_ref
 3sets-ftenc-tiled-val_kid          paths ftenc    val_kid   tiled
 3sets-ftenc-tiled-val_exp          paths ftenc    val_exp   tiled
 3sets-ftenc-tiled-val_chunk        paths ftenc    val_chunk tiled
+# Three-set eval of the RetinaFace landmark-input run (face, 2026-12-09); checkpoint already on /work2
+3sets-face-sampled-val_kid         paths face     val_kid   sampled
+3sets-face-sampled-val_exp         paths face     val_exp   sampled
+3sets-face-sampled-val_chunk       paths face     val_chunk sampled
+3sets-face-tiled-val_kid           paths face     val_kid   tiled
+3sets-face-tiled-val_exp           paths face     val_exp   tiled
+3sets-face-tiled-val_chunk         paths face     val_chunk tiled
+# Three-set eval of wsashawn run 3664758 epoch 15 (ws8, 2026-12-15); checkpoint copied to /work2
+3sets-ws8-sampled-val_kid          paths ws8      val_kid   sampled
+3sets-ws8-sampled-val_exp          paths ws8      val_exp   sampled
+3sets-ws8-sampled-val_chunk        paths ws8      val_chunk sampled
+3sets-ws8-tiled-val_kid            paths ws8      val_kid   tiled
+3sets-ws8-tiled-val_exp            paths ws8      val_exp   tiled
+3sets-ws8-tiled-val_chunk          paths ws8      val_chunk tiled
